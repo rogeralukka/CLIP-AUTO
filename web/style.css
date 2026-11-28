@@ -519,9 +519,13 @@ details.adv summary{cursor:pointer;color:var(--mu);font-size:13px}
   box-sizing: border-box; z-index: 20; touch-action: none;
 }
 .crop-box.facecam {
+  /* the cam box is smaller and often sits inside the game box: keep it on top so it can
+     still be dragged, resized and deleted */
+  z-index: 22;
   border-color: #00e5ff; background: rgba(0, 229, 255, 0.16); box-shadow: 0 0 12px rgba(0,229,255,0.25);
 }
 .crop-box.gameplay {
+  z-index: 21;
   border-color: #00ff66; background: rgba(0, 255, 102, 0.14); box-shadow: 0 0 12px rgba(0,255,102,0.22);
 }
 .crop-box-badge {

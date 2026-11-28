@@ -2664,8 +2664,10 @@ function initTimelineTrimScrubber(E, modal) {
   thumbsWrap.innerHTML = Array(16).fill(0).map(() => `<img src="${thumbUrl}" class="filmstrip-frame" alt="">`).join("");
 
   // 20-Minute window: 10 minutes (600s) before start, and 10 minutes (600s) after end
+  // ...but never past the end of what was actually captured / downloaded
+  const srcEnd = Number(E.clip.source_duration) > 0 ? Number(E.clip.source_duration) : Infinity;
   const tMin = Math.max(0, E.start - 600);
-  const tMax = E.end + 600;
+  const tMax = Math.max(E.end, Math.min(E.end + 600, srcEnd));
   const totalSpan = Math.max(30, tMax - tMin);
 
   spanInfo.textContent = `20-Min Stream Window: ${fmt(tMin)} → ${fmt(tMax)}`;
@@ -2825,11 +2827,11 @@ function initTimelineTrimScrubber(E, modal) {
 
   // Manual inputs & nudges
   inpStart.onchange = () => { E.start = Math.max(0, Math.min(E.end - 3, parseFloat(inpStart.value) || 0)); renderTrim(); };
-  inpEnd.onchange = () => { E.end = Math.max(E.start + 3, parseFloat(inpEnd.value) || (E.start + 15)); renderTrim(); };
+  inpEnd.onchange = () => { E.end = Math.min(tMax, Math.max(E.start + 3, parseFloat(inpEnd.value) || (E.start + 15))); renderTrim(); };
   $("#btn-start-minus", modal).onclick = () => { E.start = Math.max(0, E.start - 0.5); renderTrim(); };
   $("#btn-start-plus", modal).onclick = () => { E.start = Math.min(E.end - 3, E.start + 0.5); renderTrim(); };
   $("#btn-end-minus", modal).onclick = () => { E.end = Math.max(E.start + 3, E.end - 0.5); renderTrim(); };
-  $("#btn-end-plus", modal).onclick = () => { E.end = E.end + 0.5; renderTrim(); };
+  $("#btn-end-plus", modal).onclick = () => { E.end = Math.min(tMax, E.end + 0.5); renderTrim(); };
 
   // Minute-level and second-level expansion buttons
   $("#btn-min-back-1m", modal).onclick = () => { E.start = Math.max(tMin, E.start - 60.0); renderTrim(); toast(`Start expanded to ${fmt(E.start)} (-1 min)`); };

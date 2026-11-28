@@ -145,6 +145,7 @@ def light_rerender(tmp_path, monkeypatch):
 
     def render(rough, ass, out, **k):
         seen["layout"], seen["facecam"] = k.get("layout"), k.get("facecam_info")
+        _mk(out, 4096)
     monkeypatch.setattr(P, "detect_facecam", det)
     monkeypatch.setattr(P, "transcribe_clip", lambda *a, **k: [(0.0, 0.5, "hi")])
     monkeypatch.setattr(P, "render_vertical_clip", render)
@@ -182,3 +183,17 @@ def test_cleared_hook_stays_cleared(light_rerender, monkeypatch):
     clip["hook_title"] = "OLD HOOK"
     P.rerender_clip(clip, layout="gameplay", hook_title="")
     assert got["hook_title"] == ""
+
+
+def test_failed_render_keeps_old_clip(light_rerender, monkeypatch):
+    clip, seen = light_rerender
+    _mk(clip["path"], 5000)
+
+    def boom(*a, **k):
+        _mk(a[2], 10)  # half-written file
+        raise RuntimeError("ffmpeg died")
+    monkeypatch.setattr(P, "render_vertical_clip", boom)
+    with pytest.raises(RuntimeError):
+        P.rerender_clip(clip, layout="gameplay")
+    assert os.path.getsize(clip["path"]) == 5000
+    assert not os.path.exists(os.path.splitext(clip["path"])[0] + ".rendering.mp4")

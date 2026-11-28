@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import gc
 import logging
-from typing import List, Dict, Tuple, Optional
+from typing import Any, List, Dict, Tuple, Optional
 import numpy as np
 import torch
 import librosa

@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import sys
+from typing import Optional
 from pathlib import Path
 
 # Ensure repo root is on sys.path

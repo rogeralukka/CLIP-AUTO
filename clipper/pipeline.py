@@ -477,6 +477,7 @@ def render_pipeline_moments(
             )
             if tight_path != rough_path and os.path.isfile(tight_path):
                 rough_path = tight_path
+                from .detection import get_media_duration_seconds
                 dur = float(get_media_duration_seconds(rough_path) or dur)
 
         # Detect facecam and determine vertical layout
@@ -934,8 +935,21 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
                  caption_y=c_y, caption_x=caption_x, font_size=font_size, caption_glow=caption_glow)
         ass_to_use = ass
 
-    render_vertical_clip(rough, ass_to_use, clip["path"], overlay=overlay, use_cpu=cpu,
-                         layout=new_layout, facecam_info=facecam_info, progress_cb=progress_cb)
+    # Render next to the clip and swap it in only when done: the old clip stays playable while
+    # rendering, and a failed render no longer leaves a broken file in its place.
+    tmp_out = os.path.splitext(clip["path"])[0] + ".rendering.mp4"
+    try:
+        render_vertical_clip(rough, ass_to_use, tmp_out, overlay=overlay, use_cpu=cpu,
+                             layout=new_layout, facecam_info=facecam_info, progress_cb=progress_cb)
+        if not (os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 1024):
+            raise RuntimeError("Render produced no video")
+        os.replace(tmp_out, clip["path"])
+    finally:
+        if os.path.isfile(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
 
     clip = dict(clip)
     clip["start_seconds"] = new_start

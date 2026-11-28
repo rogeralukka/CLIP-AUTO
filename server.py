@@ -8,6 +8,7 @@ serves files on your own machine to your own browser (bound to 127.0.0.1).
 import datetime
 import glob
 import json
+import logging
 import os
 import re
 import shutil
@@ -48,6 +49,7 @@ from clipper.social import (  # noqa: E402
 app = FastAPI(title="CLIP AUTO Studio")
 MEDIA_DIRS = [os.path.join(ROOT, d) for d in ("clips", "exports", "downloads", "campaigns")]
 _rerender_lock = threading.Lock()
+logger = logging.getLogger("clipper.server")
 # Re-renders queued or running in THIS server process. A "busy" flag saved in a file while the
 # server was stopped would otherwise leave that clip stuck as "rendering" forever.
 _ACTIVE_RERENDERS: set = set()
@@ -325,7 +327,7 @@ def jobs():
                     c["assigned_account"] = assigned_map.get(norm_p)
                 if c.get("busy") and f"job:{j.get('id')}:{j.get('clips', []).index(c)}" not in _ACTIVE_RERENDERS:
                     c["busy"] = False
-                _enrich_clip_crop(c)
+                _enrich_clip_crop(c, j)
     except Exception:
         pass
     return [j for j in js if not j.get("is_dev_test")]
@@ -511,8 +513,10 @@ def _do_rerender(job_id: str, idx: int, body: Rerender):
 
         def _set(j):
             j["clips"][idx] = new_clip
-        mutate_job(job_id, _set)
-        _ACTIVE_RERENDERS.discard(f"job:{job_id}:{idx}")
+        try:
+            mutate_job(job_id, _set)
+        finally:
+            _ACTIVE_RERENDERS.discard(f"job:{job_id}:{idx}")
 
 
 @app.post("/api/jobs/{job_id}/clips/{idx}/rerender")
@@ -820,8 +824,48 @@ def _probe_frame_size(src: Optional[str]):
     return _FRAME_SIZE_CACHE[key]
 
 
-def _enrich_clip_crop(c: Dict[str, Any]) -> None:
+_DURATION_CACHE: Dict[str, float] = {}
+
+
+def _media_duration_cached(path: Optional[str]) -> Optional[float]:
+    """Length of a media file in seconds, cached per (file, size bucket) so polling stays cheap.
+    Growing live buffers are re-measured at most every ~16 MB of new data."""
+    if not path or not os.path.isfile(path):
+        return None
+    key = f"{path}|{os.path.getsize(path) // (16 * 1024 * 1024)}"
+    if key not in _DURATION_CACHE:
+        try:
+            from clipper.detection import get_media_duration_seconds
+            _DURATION_CACHE[key] = float(get_media_duration_seconds(path))
+        except Exception:
+            _DURATION_CACHE[key] = 0.0
+    return _DURATION_CACHE[key] or None
+
+
+def _clip_source_duration(c: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """How far the editor may extend this clip: the end of what was actually captured/downloaded."""
+    if c.get("buffer_file"):
+        return _media_duration_cached(c["buffer_file"])
+    if (c.get("filename") or "").startswith("live_"):
+        try:
+            from clipper.pipeline import _live_buffer_for_clip
+            buf = _live_buffer_for_clip(c, 0)
+            return _media_duration_cached(buf) if buf else None
+        except Exception:
+            return None
+    for cand in ((job or {}).get("video_path"), c.get("audio_path")):
+        d = _media_duration_cached(cand)
+        if d:
+            return d
+    return None
+
+
+def _enrich_clip_crop(c: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -> None:
     """Ensure clip has exact frame_size, default crop_game, and default crop_cam matching ffmpeg."""
+    try:
+        c["source_duration"] = _clip_source_duration(c, job)
+    except Exception:
+        c["source_duration"] = None
     try:
         fcam = c.get("facecam") or {}
         frame_size = fcam.get("frame_size") or _probe_frame_size(c.get("rough_path") or c.get("path")) or (1920, 1080)
