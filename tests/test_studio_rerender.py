@@ -197,3 +197,21 @@ def test_failed_render_keeps_old_clip(light_rerender, monkeypatch):
         P.rerender_clip(clip, layout="gameplay")
     assert os.path.getsize(clip["path"]) == 5000
     assert not os.path.exists(os.path.splitext(clip["path"])[0] + ".rendering.mp4")
+
+
+def test_rerender_moves_thumbnail_next_to_clip(light_rerender, monkeypatch):
+    """The renderer writes <out>.jpg beside its temp file; after the swap the
+    clip's own .jpg must be the new one and no .rendering.jpg may be left behind."""
+    clip, seen = light_rerender
+    base = os.path.splitext(clip["path"])[0]
+    _mk(base + ".jpg", 111)  # old thumbnail
+
+    def fake_render(*a, **k):
+        out = a[2]
+        _mk(out, 4000)
+        _mk(os.path.splitext(out)[0] + ".jpg", 222)
+        return out
+    monkeypatch.setattr(P, "render_vertical_clip", fake_render)
+    P.rerender_clip(clip, layout="gameplay")
+    assert os.path.getsize(base + ".jpg") == 222
+    assert not os.path.exists(base + ".rendering.jpg")

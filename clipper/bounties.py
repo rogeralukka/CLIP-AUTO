@@ -157,26 +157,34 @@ DEFAULT_BOUNTIES: List[Dict[str, Any]] = [
 ]
 
 
+_DEFAULT_IDS = {b["id"] for b in DEFAULT_BOUNTIES}
+
+
 def load_bounties() -> List[Dict[str, Any]]:
     """Load bounties from disk and annotate with local campaign import status."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
     bounties: List[Dict[str, Any]] = []
+    had_file = os.path.isfile(BOUNTIES_FILE)
 
-    if os.path.isfile(BOUNTIES_FILE):
+    if had_file:
         try:
             with open(BOUNTIES_FILE, "r", encoding="utf-8") as f:
                 bounties = json.load(f) or []
         except Exception as e:
             logger.warning(f"Error loading {BOUNTIES_FILE}: {e}")
 
-    if not bounties:
-        bounties = list(DEFAULT_BOUNTIES)
+    if not bounties and not had_file:
+        # first run only: seed with examples (deleting them all must not bring them back)
+        bounties = [dict(b) for b in DEFAULT_BOUNTIES]
         save_bounties(bounties)
 
     # Check imported campaigns
     local_campaigns = {c["id"]: c for c in list_campaigns()}
     for b in bounties:
         bid = b.get("id")
+        # The built-in entries carry made-up amounts. Mark them so the UI never shows
+        # them as real money, until the user edits the figures themselves.
+        b["example"] = bid in _DEFAULT_IDS and not b.get("verified")
         camp = local_campaigns.get(bid)
         if camp:
             b["is_imported"] = True
@@ -193,8 +201,10 @@ def load_bounties() -> List[Dict[str, Any]]:
 def save_bounties(bounties: List[Dict[str, Any]]) -> None:
     """Save bounties list to disk."""
     os.makedirs(CONFIG_DIR, exist_ok=True)
+    derived = ("example", "is_imported", "campaign_id")
+    clean = [{k: v for k, v in b.items() if k not in derived} for b in bounties]
     with open(BOUNTIES_FILE, "w", encoding="utf-8") as f:
-        json.dump(bounties, f, indent=2)
+        json.dump(clean, f, indent=2)
 
 
 def get_bounty(bounty_id: str) -> Optional[Dict[str, Any]]:
@@ -217,6 +227,9 @@ def upsert_bounty(bounty_data: Dict[str, Any]) -> str:
     entry.setdefault("source", "custom")
     entry.setdefault("source_name", "Custom / Discord")
     entry.setdefault("status", "ACTIVE")
+    entry.pop("example", None)
+    if any(bounty_data.get(k) for k in ("payout_rate", "pool_size", "budget_remaining")):
+        entry["verified"] = True
 
     if existing_idx >= 0:
         bounties[existing_idx].update(entry)

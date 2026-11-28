@@ -944,12 +944,17 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
         if not (os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 1024):
             raise RuntimeError("Render produced no video")
         os.replace(tmp_out, clip["path"])
+        # the renderer writes its thumbnail next to the file it rendered: bring it along
+        tmp_jpg = os.path.splitext(tmp_out)[0] + ".jpg"
+        if os.path.isfile(tmp_jpg):
+            os.replace(tmp_jpg, os.path.splitext(clip["path"])[0] + ".jpg")
     finally:
-        if os.path.isfile(tmp_out):
-            try:
-                os.remove(tmp_out)
-            except OSError:
-                pass
+        for leftover in (tmp_out, os.path.splitext(tmp_out)[0] + ".jpg"):
+            if os.path.isfile(leftover):
+                try:
+                    os.remove(leftover)
+                except OSError:
+                    pass
 
     clip = dict(clip)
     clip["start_seconds"] = new_start

@@ -26,7 +26,7 @@ from .process_manager import (
 
 logger = logging.getLogger("clipper.queue")
 
-JOBS_FILE = "jobs.json"
+JOBS_FILE = os.environ.get("CLIP_AUTO_JOBS_FILE", "jobs.json")  # tests point this elsewhere
 _LOCK = threading.Lock()
 _WORKER_THREAD: Optional[threading.Thread] = None
 

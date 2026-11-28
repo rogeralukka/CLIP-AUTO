@@ -17,6 +17,7 @@ import soundfile as sf
 import librosa
 
 from .models import Utterance
+from .postprocess import normalise_emotion_label
 
 logger = logging.getLogger("clipper.hearing.emotion")
 
@@ -78,7 +79,7 @@ def extract_utterance_emotions(
                         scores = record.get("scores", [])
                         if labels and scores:
                             max_i = int(np.argmax(scores))
-                            utterances[idx].emotion = str(labels[max_i]).lower()
+                            utterances[idx].emotion = normalise_emotion_label(labels[max_i])
                             utterances[idx].emotion_prob = float(scores[max_i])
                 except Exception as e:
                     logger.debug(f"Emotion prediction failed for utt {idx}: {e}")

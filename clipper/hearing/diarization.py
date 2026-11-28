@@ -81,7 +81,9 @@ def diarize_audio(
     Returns (turns, engine_used).
     """
     hf_token = _get_hf_token()
-    use_pyannote = bool(hf_token) and (config_diarizer == "pyannote")
+    # "auto" (and "pyannote") use pyannote whenever a HF_TOKEN is available;
+    # "speechbrain" forces the local ECAPA fallback.
+    use_pyannote = bool(hf_token) and (config_diarizer in ("pyannote", "auto"))
     engine_name = "pyannote/speaker-diarization-3.1" if use_pyannote else "ECAPA-TDNN Clustering Fallback (SpeechBrain)"
 
     logger.info(f"Diarization engine selected: {engine_name}")
@@ -166,6 +168,9 @@ def _diarize_ecapa_clustering(
             )
             labels = clustering.fit_predict(X)
 
+        durs = [e - s for s, e in valid_spans]
+        labels = merge_tiny_clusters(X, list(labels), durs)
+
         turns: List[SpeakerTurn] = []
         for (start, end), lbl in zip(valid_spans, labels):
             turns.append(SpeakerTurn(
@@ -184,6 +189,51 @@ def _diarize_ecapa_clustering(
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def merge_tiny_clusters(
+    X: np.ndarray,
+    labels: List[int],
+    durations: List[float],
+    min_total_s: float = 10.0,
+    min_similarity: float = 0.35,
+) -> List[int]:
+    """Fold clusters with under `min_total_s` of speech into the nearest big cluster.
+
+    Strict clustering splits one person into many small "speakers" (a shout, a
+    whisper, a line over loud game audio). A small cluster is moved into the big
+    cluster whose average voice is closest, but only if it is at least somewhat
+    similar (`min_similarity` cosine), so a genuinely different short voice
+    (an NPC line, a TTS donation) stays on its own.
+    """
+    labels = [int(l) for l in labels]
+    totals: Dict[int, float] = {}
+    for l, d in zip(labels, durations):
+        totals[l] = totals.get(l, 0.0) + d
+    big = [l for l, t in totals.items() if t >= min_total_s]
+    small = [l for l, t in totals.items() if t < min_total_s]
+    if not big or not small:
+        return labels
+
+    def centroid(lbl: int) -> np.ndarray:
+        c = X[[i for i, l in enumerate(labels) if l == lbl]].mean(axis=0)
+        n = np.linalg.norm(c)
+        return c / n if n > 1e-6 else c
+
+    big_c = {l: centroid(l) for l in big}
+    remap: Dict[int, int] = {}
+    for l in small:
+        c = centroid(l)
+        best, best_sim = None, -1.0
+        for b, bc in big_c.items():
+            sim = float(np.dot(c, bc))
+            if sim > best_sim:
+                best, best_sim = b, sim
+        if best is not None and best_sim >= min_similarity:
+            remap[l] = best
+    if remap:
+        logger.info(f"Merged {len(remap)} tiny speaker clusters into bigger ones: {remap}")
+    return [remap.get(l, l) for l in labels]
 
 
 def _mark_messy_overlaps(turns: List[SpeakerTurn], overlap_threshold_s: float = 3.0):

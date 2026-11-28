@@ -48,10 +48,19 @@ def main():
     parser.add_argument("--end", default=None, help="End time in HH:MM:SS or seconds")
     parser.add_argument("--mode", default="heavy", choices=["heavy", "light"], help="Processing mode: heavy (all models) or light (fast)")
     parser.add_argument("--output-dir", default=None, help="Custom output directory for hearing.jsonl and hearing.txt")
-    parser.add_argument("--diarizer", default="speechbrain", choices=["speechbrain", "pyannote"], help="Diarizer engine")
+    parser.add_argument("--diarizer", default=None, choices=["auto", "speechbrain", "pyannote"],
+                        help="Diarizer engine (default: config hearing.diarizer; pyannote is used whenever HF_TOKEN is set)")
+    parser.add_argument("--streamer", default=None,
+                        help="Whose stream this is, e.g. SPEED. Matches/enrolls that voice in data/voices. Leave out for anyone else.")
     parser.add_argument("--llm-model", default=None, help="Preferred LLM model for narrative pass")
 
     args = parser.parse_args()
+    if args.diarizer is None:
+        try:
+            from clipper.config import load_config
+            args.diarizer = ((load_config() or {}).get("hearing", {}) or {}).get("diarizer", "auto")
+        except Exception:
+            args.diarizer = "auto"
 
     start_s = _parse_hms(args.start)
     end_s = _parse_hms(args.end)
@@ -71,6 +80,7 @@ def main():
         mode=args.mode,
         config_diarizer=args.diarizer,
         preferred_llm_model=args.llm_model,
+        streamer=args.streamer,
     )
 
     print("\n" + "=" * 80)
@@ -90,8 +100,14 @@ def main():
         print(f"  {stage:<25}: {t:>8.2f}s")
 
     print("\nStage Peak VRAM:")
+    def _mb(x):
+        return f"{x:>7.1f} MB" if isinstance(x, (int, float)) else "    n/a   "
     for stage, v in summary["stage_vram"].items():
-        print(f"  {stage:<25}: alloc {v['alloc_mb']:>7.1f} MB | res {v['reserved_mb']:>7.1f} MB")
+        if v.get("skipped"):
+            print(f"  {stage:<25}: skipped")
+            continue
+        print(f"  {stage:<25}: GPU peak {_mb(v.get('gpu_peak_mb'))} | torch peak {_mb(v.get('torch_peak_mb'))}"
+              f" | left after {_mb(v.get('after_reserved_mb'))}")
 
 
 if __name__ == "__main__":

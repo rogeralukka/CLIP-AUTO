@@ -71,6 +71,7 @@ def transcribe_and_align(
 
             speaker = best_turn.speaker if best_turn else "SPEAKER_0"
             live_media = best_turn.live_media if best_turn else "live"
+            live_conf = best_turn.live_media_confidence if best_turn else "none"
 
             utterances.append(Utterance(
                 start=start_t,
@@ -78,6 +79,7 @@ def transcribe_and_align(
                 speaker=speaker,
                 text=text,
                 live_media=live_media,
+                live_media_confidence=live_conf,
                 language=info.language or "en",
             ))
 

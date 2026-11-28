@@ -108,7 +108,8 @@ def process_narrative_pass(
         # Format transcript lines
         lines = []
         for orig_idx, u in window_utts:
-            ev_str = f" ({u.emotion})" if u.emotion else ""
+            shown = u.emotion and u.emotion != "neutral" and getattr(u, "emotion_confident", True)
+            ev_str = f" ({u.emotion})" if shown else ""
             pros_str = f" [{u.prosody_summary}]" if u.prosody_summary else ""
             lines.append(f"[{orig_idx}] {u.speaker} ({u.live_media}): \"{u.text}\"{ev_str}{pros_str}")
 

@@ -47,7 +47,7 @@ def test_models_serialization():
         start=1.2, end=4.8, speaker="SPEED", text="Hello world",
         live_media="live", role="reaction", emotion="surprised",
         emotion_prob=0.85, pitch_hz=210.0, loudness_db=-14.0,
-        prosody_summary="louder than usual"
+        prosody_summary="louder than usual", live_media_confidence="high",
     )
     ud = utt.to_dict()
     assert ud["type"] == "utterance"

@@ -28,12 +28,25 @@ def classify_live_vs_media(
     vocals_mono_16k: np.ndarray,
     no_vocals_mono_16k: np.ndarray,
     sr: int = 16000,
+    stems_available: bool = True,
 ) -> None:
     """Classify each speaker turn as 'live' (mic) or 'media' (game/video/TTS).
-    
-    Mutates turns in place with live_media and evidence.
+
+    Mutates turns in place with live_media, evidence and live_media_confidence.
+    The thresholds below have not been checked against labelled clips yet, so
+    every sound-only decision is marked low confidence. Without a vocal/backing
+    split (light mode) the two "stems" are the same audio and the SNR test means
+    nothing, so nothing is decided at all.
     """
+    if not stems_available:
+        for turn in turns:
+            turn.live_media = "live"
+            turn.live_media_confidence = "none"
+            turn.evidence = "no stem split (light mode): live/media not checked"
+        return
+
     for turn in turns:
+        turn.live_media_confidence = "low"
         s_idx = max(0, int(turn.start * sr))
         e_idx = min(len(vocals_mono_16k), int(turn.end * sr))
         if e_idx - s_idx < int(0.15 * sr):
@@ -90,7 +103,9 @@ def apply_visual_evidence_hook(
     """
     if game_subtitle_match or (cutscene_detected and not streamer_mouth_moving):
         turn.live_media = "media"
+        turn.live_media_confidence = "high"
         turn.evidence += " | sight: game subtitle / cutscene confirmed"
     elif streamer_mouth_moving:
         turn.live_media = "live"
+        turn.live_media_confidence = "high"
         turn.evidence += " | sight: streamer mouth movement confirmed"

@@ -2,8 +2,9 @@
 
 Manages persistent speaker embeddings in data/voices/<name>.npy.
 Features:
-- Auto-enrolls the main streamer from the dominant speaker in the first 10-20 minutes.
-- Matches unknown speakers to gallery using ECAPA cosine similarity (threshold >= 0.70).
+- Enrolls the main streamer only when the caller says whose stream it is (auto_enroll).
+- Matches speakers to the gallery by ECAPA cosine score with a threshold and a
+  lead-over-second-best margin (see DEFAULT_MATCH_THRESHOLD).
 - Assigns stable names: enrolled names (SPEED, KAI), or GUEST_A/B, GAME_VOICE_1/2.
 - Respects data/voices/names.json user renames.
 """
@@ -68,85 +69,117 @@ def enroll_streamer_if_missing(
     return target_path
 
 
+# ECAPA (VoxCeleb) cosine scores for the same person across different recordings
+# usually land around 0.4-0.75, and Demucs-separated vocals over game audio score
+# lower still. The old 0.70 cut-off turned the real streamer into GUEST_A on most
+# streams. These are starting values; config `hearing.voice_match_threshold` /
+# `hearing.voice_match_margin` override them once real pairs have been checked.
+DEFAULT_MATCH_THRESHOLD = 0.45
+DEFAULT_MATCH_MARGIN = 0.08
+
+
+def _match_threshold() -> Tuple[float, float]:
+    try:
+        from ..config import load_config
+        h = (load_config() or {}).get("hearing", {}) or {}
+        return (float(h.get("voice_match_threshold", DEFAULT_MATCH_THRESHOLD)),
+                float(h.get("voice_match_margin", DEFAULT_MATCH_MARGIN)))
+    except Exception:
+        return DEFAULT_MATCH_THRESHOLD, DEFAULT_MATCH_MARGIN
+
+
+def match_gallery(
+    emb: Optional[np.ndarray],
+    gallery: Dict[str, np.ndarray],
+    threshold: float,
+    margin: float,
+) -> Tuple[Optional[str], float]:
+    """Return (name, score) of the gallery voice this embedding belongs to, or (None, best).
+
+    A match needs the best score >= threshold AND a clear lead (`margin`) over the
+    second-best voice, so two similar-sounding enrolled voices never get mixed up.
+    """
+    if emb is None or not gallery:
+        return None, -1.0
+    n = np.linalg.norm(emb)
+    if n <= 1e-6:
+        return None, -1.0
+    emb = emb / n
+    scored = sorted(((float(np.dot(emb, g)), name) for name, g in gallery.items()), reverse=True)
+    best, name = scored[0]
+    second = scored[1][0] if len(scored) > 1 else -1.0
+    if best >= threshold and best - second >= margin:
+        return name, best
+    return None, best
+
+
 def identify_speakers(
     turns: List[SpeakerTurn],
     speaker_embeddings: Dict[str, np.ndarray],
     default_streamer: str = "SPEED",
-    similarity_threshold: float = 0.70,
+    similarity_threshold: Optional[float] = None,
     gallery_dir: str = VOICES_DIR,
+    margin: Optional[float] = None,
+    auto_enroll: bool = False,
 ) -> Dict[str, str]:
     """Match clustered speakers to the voice gallery or assign stable GUEST/GAME labels.
-    
+
+    - Several raw clusters may match the same gallery voice (one person split by
+      the clusterer); they all get that name.
+    - The streamer is only written into the gallery when `auto_enroll` is set
+      (the caller knows whose stream this is). Otherwise the biggest unknown live
+      voice is called STREAMER, so a MrBeast video can never be saved as "SPEED".
+
     Returns mapping: {raw_speaker_id: resolved_name}.
     """
-    gallery = load_voice_gallery(gallery_dir)
-    user_names = load_user_name_mappings()
+    thr_cfg, margin_cfg = _match_threshold()
+    threshold = thr_cfg if similarity_threshold is None else similarity_threshold
+    margin = margin_cfg if margin is None else margin
 
-    # Calculate speech duration per raw speaker cluster
+    gallery = load_voice_gallery(gallery_dir)
+    user_names = load_user_name_mappings(os.path.join(gallery_dir, "names.json"))
+
     durations: Dict[str, float] = {}
     for t in turns:
-        dur = t.end - t.start
-        durations[t.speaker] = durations.get(t.speaker, 0.0) + dur
-
+        durations[t.speaker] = durations.get(t.speaker, 0.0) + (t.end - t.start)
     sorted_speakers = sorted(durations.keys(), key=lambda s: durations[s], reverse=True)
+
+    def mostly_media(spk: str) -> bool:
+        spk_turns = [t for t in turns if t.speaker == spk]
+        media = sum(1 for t in spk_turns if t.live_media == "media")
+        return bool(spk_turns) and media > len(spk_turns) * 0.5
 
     resolved: Dict[str, str] = {}
     guest_idx = 0
     game_idx = 1
-
-    # Check if gallery has default streamer
-    has_streamer = default_streamer in gallery
-
-    # Auto-enroll dominant speaker if gallery is empty
-    if not has_streamer and sorted_speakers and sorted_speakers[0] in speaker_embeddings:
-        dominant_raw = sorted_speakers[0]
-        dom_emb = speaker_embeddings[dominant_raw]
-        enroll_streamer_if_missing(default_streamer, dom_emb, gallery_dir)
-        gallery[default_streamer] = dom_emb
-
-    assigned_gallery_names = set()
+    streamer_named = False
 
     for spk in sorted_speakers:
-        emb = speaker_embeddings.get(spk)
-        matched_name = None
-        best_sim = -1.0
-
-        if emb is not None:
-            norm = np.linalg.norm(emb)
-            if norm > 1e-6:
-                emb = emb / norm
-            for g_name, g_emb in gallery.items():
-                if g_name in assigned_gallery_names:
-                    continue
-                sim = float(np.dot(emb, g_emb))
-                if sim > best_sim:
-                    best_sim = sim
-                    if sim >= similarity_threshold:
-                        matched_name = g_name
-
-        if matched_name:
-            final_name = matched_name
-            assigned_gallery_names.add(final_name)
-        else:
-            # Check if majority of turns are media or live
-            spk_turns = [t for t in turns if t.speaker == spk]
-            media_count = sum(1 for t in spk_turns if t.live_media == "media")
-            is_game = media_count > len(spk_turns) * 0.5
-
-            if is_game:
-                final_name = f"GAME_VOICE_{game_idx}"
-                game_idx += 1
+        name, score = match_gallery(speaker_embeddings.get(spk), gallery, threshold, margin)
+        if name:
+            final_name = name
+            streamer_named = streamer_named or name == default_streamer
+        elif mostly_media(spk):
+            final_name = f"GAME_VOICE_{game_idx}"
+            game_idx += 1
+        elif not streamer_named and spk in speaker_embeddings:
+            # biggest live voice, and no gallery voice was recognised as the streamer
+            if auto_enroll and default_streamer not in gallery:
+                enroll_streamer_if_missing(default_streamer, speaker_embeddings[spk], gallery_dir)
+                gallery[default_streamer] = speaker_embeddings[spk] / max(np.linalg.norm(speaker_embeddings[spk]), 1e-6)
+                final_name = default_streamer
             else:
-                final_name = f"GUEST_{chr(ord('A') + guest_idx)}"
-                guest_idx += 1
+                final_name = "STREAMER"
+            streamer_named = True
+        else:
+            final_name = f"GUEST_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"GUEST_{guest_idx + 1}"
+            guest_idx += 1
 
-        # Apply manual rename mapping if present
         if final_name in user_names:
             final_name = user_names[final_name]
-
         resolved[spk] = final_name
+        logger.debug(f"{spk}: {final_name} (best gallery score {score:.2f})")
 
-    # Apply resolved names to turns
     for t in turns:
         if t.speaker in resolved:
             t.speaker = resolved[t.speaker]

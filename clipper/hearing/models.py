@@ -38,6 +38,8 @@ class SpeakerTurn:
     live_media: str = "live"  # "live" | "media"
     evidence: str = ""
     is_messy_overlap: bool = False
+    # H5 is an uncalibrated sound heuristic: "low" unless the sight layer confirms
+    live_media_confidence: str = "low"  # "none" | "low" | "high"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -47,6 +49,7 @@ class SpeakerTurn:
             "speaker": self.speaker,
             "live_media": self.live_media,
             "evidence": self.evidence,
+            "live_media_confidence": self.live_media_confidence,
             "is_messy_overlap": self.is_messy_overlap,
         }
 
@@ -68,6 +71,10 @@ class Utterance:
     prosody_summary: str = ""
     language: str = "en"
     music_context: Optional[str] = None
+    live_media_confidence: str = "low"
+    # raw model guess is kept in `emotion`; this says whether it is worth showing
+    # (unusual for this speaker AND the voice itself changed)
+    emotion_confident: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -76,10 +83,12 @@ class Utterance:
             "end": round(self.end, 2),
             "speaker": self.speaker,
             "live_media": self.live_media,
+            "live_media_confidence": self.live_media_confidence,
             "text": self.text,
             "role": self.role,
             "emotion": self.emotion,
             "emotion_prob": round(self.emotion_prob, 2),
+            "emotion_confident": self.emotion_confident,
             "pitch_hz": round(self.pitch_hz, 1) if self.pitch_hz is not None else None,
             "pitch_vs_normal_st": self.pitch_vs_normal_st,
             "loudness_db": round(self.loudness_db, 1),
@@ -97,8 +106,12 @@ class Utterance:
         """
         ts = format_timestamp(self.start)
         tag = "[live, mic]" if self.live_media == "live" else "[media]"
+        if self.live_media_confidence == "low":
+            tag = "[live?]" if self.live_media == "live" else "[media?]"
+        elif self.live_media_confidence == "none":
+            tag = "[?]"
         how_parts = []
-        if self.emotion:
+        if self.emotion and self.emotion_confident and self.emotion != "neutral":
             how_parts.append(f"{self.emotion} {self.emotion_prob:.2f}")
         if self.prosody_summary:
             how_parts.append(self.prosody_summary)

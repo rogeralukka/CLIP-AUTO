@@ -33,6 +33,7 @@ from .transcribe import transcribe_and_align
 from .emotion import extract_utterance_emotions
 from .prosody import analyse as analyse_prosody
 from .narrative import process_narrative_pass
+from .postprocess import merge_sentences, calibrate_emotions
 
 logger = logging.getLogger("clipper.hearing.pipeline")
 
@@ -44,6 +45,81 @@ def _get_vram_mb() -> Tuple[float, float]:
         res = torch.cuda.memory_reserved() / (1024 * 1024)
         return round(alloc, 1), round(res, 1)
     return 0.0, 0.0
+
+
+def _nvidia_smi_used_mb() -> Optional[float]:
+    """Whole-GPU memory in use (MB) as nvidia-smi sees it, or None."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip().splitlines()
+        return float(out[0]) if out else None
+    except Exception:
+        return None
+
+
+class StageVram:
+    """Measure the real peak GPU memory of one stage.
+
+    torch's own counters miss memory that is not allocated through PyTorch
+    (faster-whisper/CTranslate2, Ollama, ONNX), and reading them after the model
+    was freed always shows ~0. So two things are recorded *during* the stage:
+      - torch_peak_mb: torch.cuda.max_memory_reserved since the stage began
+      - gpu_peak_mb:   highest nvidia-smi reading minus the reading at the start
+                       (covers every library; polled every 0.25 s)
+    """
+
+    def __init__(self, poll_s: float = 0.25):
+        self.poll_s = poll_s
+        self.result: Dict[str, Optional[float]] = {}
+        self._stop = None
+        self._thread = None
+        self._base: Optional[float] = None
+        self._peak: Optional[float] = None
+
+    def __enter__(self):
+        import threading
+        if torch.cuda.is_available():
+            try:
+                torch.cuda.reset_peak_memory_stats()
+            except Exception:
+                pass
+        self._base = _nvidia_smi_used_mb()
+        self._peak = self._base
+        if self._base is not None:
+            self._stop = threading.Event()
+
+            def poll():
+                while not self._stop.wait(self.poll_s):
+                    v = _nvidia_smi_used_mb()
+                    if v is not None and (self._peak is None or v > self._peak):
+                        self._peak = v
+            self._thread = threading.Thread(target=poll, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+            self._thread.join(timeout=2)
+        torch_peak = None
+        if torch.cuda.is_available():
+            try:
+                torch_peak = round(torch.cuda.max_memory_reserved() / (1024 * 1024), 1)
+            except Exception:
+                torch_peak = None
+        gpu_peak = None
+        if self._base is not None and self._peak is not None:
+            gpu_peak = round(max(0.0, self._peak - self._base), 1)
+        alloc, res = _get_vram_mb()
+        self.result = {
+            "torch_peak_mb": torch_peak,
+            "gpu_peak_mb": gpu_peak,
+            "after_alloc_mb": alloc,
+            "after_reserved_mb": res,
+        }
+        return False
 
 
 def _clear_gpu():
@@ -60,10 +136,16 @@ def run_hearing_pipeline(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
     mode: str = "heavy",  # "heavy" | "light"
-    config_diarizer: str = "speechbrain",
+    config_diarizer: str = "auto",
     preferred_llm_model: Optional[str] = None,
+    streamer: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute complete Hearing Engine (H1-H8) sequentially over input audio."""
+    """Execute complete Hearing Engine (H1-H8) sequentially over input audio.
+
+    `streamer`: whose stream this is (e.g. "SPEED"). When given, that voice is
+    matched / enrolled in data/voices; when not, the main voice is called STREAMER.
+    `config_diarizer`: "auto" uses pyannote when HF_TOKEN is set, else ECAPA.
+    """
     start_time_wall = time.perf_counter()
     _clear_gpu()
 
@@ -99,154 +181,126 @@ def run_hearing_pipeline(
     stage_timings["cut_audio"] = round(time.perf_counter() - t0, 2)
     logger.info(f"Target audio duration: {total_audio_duration_s:.1f}s ({format_timestamp(total_audio_duration_s)})")
 
-    # 1. H1 Stem Separation (htdemucs)
-    t0 = time.perf_counter()
-    stems_dir = os.path.join(output_dir, "stems")
-    if mode == "heavy":
-        vocals_wav, no_vocals_wav = separate_stems(active_audio_path, stems_dir)
-        alloc, res = _get_vram_mb()
-        stage_vram["H1: Demucs Stems"] = {"alloc_mb": alloc, "reserved_mb": res}
+    def stage(name: str, fn, *, skip: bool = False):
+        """Run one stage, recording wall time and real peak VRAM, then flush the GPU."""
+        t_start = time.perf_counter()
+        if skip:
+            stage_vram[name] = {"skipped": True}
+            stage_timings[name] = 0.0
+            return None
+        with StageVram() as meter:
+            out = fn()
         _clear_gpu()
+        stage_vram[name] = meter.result
+        stage_timings[name] = round(time.perf_counter() - t_start, 2)
+        return out
+
+    # 1. H1 Stem Separation (htdemucs)
+    stems_dir = os.path.join(output_dir, "stems")
+    stems = stage("H1: Demucs Stems", lambda: separate_stems(active_audio_path, stems_dir),
+                  skip=(mode != "heavy"))
+    if stems:
+        vocals_wav, no_vocals_wav = stems
+        have_stems = True
     else:
-        vocals_wav = active_audio_path
-        no_vocals_wav = active_audio_path
-        stage_vram["H1: Demucs Stems"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
-    stage_timings["H1: Demucs Stems"] = round(time.perf_counter() - t0, 2)
+        vocals_wav = no_vocals_wav = active_audio_path
+        have_stems = False
 
     # 2. H1 Voice Activity Detection (Silero VAD)
-    t0 = time.perf_counter()
-    speech_spans = get_speech_intervals(vocals_wav)
-    alloc, res = _get_vram_mb()
-    stage_vram["H1: Silero VAD"] = {"alloc_mb": alloc, "reserved_mb": res}
-    _clear_gpu()
-    stage_timings["H1: Silero VAD"] = round(time.perf_counter() - t0, 2)
+    speech_spans = stage("H1: Silero VAD", lambda: get_speech_intervals(vocals_wav))
 
     # 3. H2 Sound Event Tagging (PANNs CNN14)
-    t0 = time.perf_counter()
-    sound_events = tag_audio_events(active_audio_path)
-    alloc, res = _get_vram_mb()
-    stage_vram["H2: PANNs Tagger"] = {"alloc_mb": alloc, "reserved_mb": res}
-    _clear_gpu()
-    stage_timings["H2: PANNs Tagger"] = round(time.perf_counter() - t0, 2)
+    sound_events = stage("H2: PANNs Tagger", lambda: tag_audio_events(active_audio_path))
 
     # 4. H2 Music Mood & Copyright (LAION-CLAP)
-    t0 = time.perf_counter()
-    music_moods = []
-    if mode == "heavy":
-        music_moods = classify_music_moods(active_audio_path)
-        alloc, res = _get_vram_mb()
-        stage_vram["H2: CLAP Music"] = {"alloc_mb": alloc, "reserved_mb": res}
-        _clear_gpu()
-    else:
-        stage_vram["H2: CLAP Music"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
-    stage_timings["H2: CLAP Music"] = round(time.perf_counter() - t0, 2)
+    music_moods = stage("H2: CLAP Music", lambda: classify_music_moods(active_audio_path),
+                        skip=(mode != "heavy")) or []
 
     # 5. H3 Speaker Diarization
-    t0 = time.perf_counter()
-    turns, diarizer_used = diarize_audio(
+    turns, diarizer_used = stage("H3: Diarization", lambda: diarize_audio(
         audio_path=vocals_wav,
         speech_spans=speech_spans,
         config_diarizer=config_diarizer,
-    )
-    alloc, res = _get_vram_mb()
-    stage_vram["H3: Diarization"] = {"alloc_mb": alloc, "reserved_mb": res}
-    _clear_gpu()
-    stage_timings["H3: Diarization"] = round(time.perf_counter() - t0, 2)
+    ))
 
-    # 6. H4 Voice Gallery & Streamer Auto-Enrollment
-    t0 = time.perf_counter()
-    # Compute speaker embeddings for turns using ECAPA
+    # 6. H5 Live Person vs Media Voice. Runs BEFORE naming, because naming uses it
+    #    to tell a game character (GAME_VOICE_n) from a guest (GUEST_x).
     y_voc, sr_voc = librosa.load(vocals_wav, sr=16000, mono=True)
-    extractor = ECAPAEfficiencyExtractor()
-    speaker_embeddings: Dict[str, np.ndarray] = {}
-    try:
-        spk_raw_list = list(set(t.speaker for t in turns))
-        for spk in spk_raw_list:
-            spk_turns = [t for t in turns if t.speaker == spk]
-            # sample up to 5 longest turns for stable profile
-            spk_turns = sorted(spk_turns, key=lambda t: t.end - t.start, reverse=True)[:5]
-            embs = []
-            for t in spk_turns:
-                s_i = int(t.start * sr_voc)
-                e_i = int(t.end * sr_voc)
-                if e_i - s_i > int(0.3 * sr_voc):
-                    embs.append(extractor.extract_embedding(y_voc[s_i:e_i]))
-            if embs:
-                mean_emb = np.mean(embs, axis=0)
-                mean_emb = mean_emb / np.linalg.norm(mean_emb)
-                speaker_embeddings[spk] = mean_emb
-    finally:
-        del extractor
-        _clear_gpu()
+    y_no_voc = librosa.load(no_vocals_wav, sr=16000, mono=True)[0] if have_stems else y_voc
+    stage("H5: Live vs Media", lambda: classify_live_vs_media(
+        turns, y_voc, y_no_voc, sr=16000, stems_available=have_stems))
 
-    resolved_names = identify_speakers(turns, speaker_embeddings)
-    stage_timings["H4: Voice Gallery"] = round(time.perf_counter() - t0, 2)
-    stage_vram["H4: Voice Gallery"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
+    # 7. H4 Voice Gallery & Streamer Identification
+    def _voice_gallery():
+        extractor = ECAPAEfficiencyExtractor()
+        speaker_embeddings: Dict[str, np.ndarray] = {}
+        try:
+            for spk in set(t.speaker for t in turns):
+                # up to 5 longest turns for a stable voice print
+                spk_turns = sorted((t for t in turns if t.speaker == spk),
+                                   key=lambda t: t.end - t.start, reverse=True)[:5]
+                embs = []
+                for t in spk_turns:
+                    s_i, e_i = int(t.start * sr_voc), int(t.end * sr_voc)
+                    if e_i - s_i > int(0.3 * sr_voc):
+                        embs.append(extractor.extract_embedding(y_voc[s_i:e_i]))
+                if embs:
+                    mean_emb = np.mean(embs, axis=0)
+                    speaker_embeddings[spk] = mean_emb / max(np.linalg.norm(mean_emb), 1e-6)
+        finally:
+            del extractor
+        return identify_speakers(
+            turns, speaker_embeddings,
+            default_streamer=(streamer or "SPEED").upper(),
+            auto_enroll=bool(streamer),
+        )
+    stage("H4: Voice Gallery", _voice_gallery)
 
-    # 7. H5 Live Person vs Media Voice Classification
-    t0 = time.perf_counter()
-    y_no_voc, _ = librosa.load(no_vocals_wav, sr=16000, mono=True)
-    classify_live_vs_media(turns, y_voc, y_no_voc, sr=16000)
-    stage_timings["H5: Live vs Media"] = round(time.perf_counter() - t0, 2)
-    stage_vram["H5: Live vs Media"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
-
-    # 8. H6 Speech Transcription (faster-whisper large-v3-turbo)
-    t0 = time.perf_counter()
-    utterances = transcribe_and_align(vocals_wav, turns)
-    alloc, res = _get_vram_mb()
-    stage_vram["H6: Transcription"] = {"alloc_mb": alloc, "reserved_mb": res}
-    _clear_gpu()
-    stage_timings["H6: Transcription"] = round(time.perf_counter() - t0, 2)
+    # 8. H6 Speech Transcription (faster-whisper large-v3-turbo), then join chopped sentences
+    utterances = stage("H6: Transcription", lambda: transcribe_and_align(vocals_wav, turns))
+    n_raw = len(utterances)
+    utterances = merge_sentences(utterances)
+    logger.info(f"Sentence merge: {n_raw} Whisper pieces -> {len(utterances)} utterances")
 
     # 9. H7 Speech Emotion (emotion2vec+ base)
-    t0 = time.perf_counter()
-    if mode == "heavy":
-        extract_utterance_emotions(vocals_wav, utterances)
-        alloc, res = _get_vram_mb()
-        stage_vram["H7: Speech Emotion"] = {"alloc_mb": alloc, "reserved_mb": res}
-        _clear_gpu()
-    else:
-        stage_vram["H7: Speech Emotion"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
-    stage_timings["H7: Speech Emotion"] = round(time.perf_counter() - t0, 2)
+    stage("H7: Speech Emotion", lambda: extract_utterance_emotions(vocals_wav, utterances),
+          skip=(mode != "heavy"))
 
     # 10. H7 Prosody Dynamics (Speech-Only YIN F0 + RMS)
-    t0 = time.perf_counter()
-    spans_to_analyse = [(u.start, u.end, u.speaker) for u in utterances]
-    prosody_results = analyse_prosody(y_voc, 16000, spans_to_analyse)
-    for u, p in zip(utterances, prosody_results):
-        u.pitch_hz = p.pitch_hz
-        u.pitch_vs_normal_st = p.pitch_vs_normal_st
-        u.loudness_db = p.loudness_db
-        u.loudness_vs_normal_db = p.loudness_vs_normal_db
-
-        desc_parts = []
-        if p.loudness_vs_normal_db is not None:
-            if p.loudness_vs_normal_db >= 4.0:
-                desc_parts.append("louder than usual")
-            elif p.loudness_vs_normal_db <= -4.0:
-                desc_parts.append("quieter than usual")
-        if p.pitch_vs_normal_st is not None:
-            if p.pitch_vs_normal_st >= 3.0:
-                desc_parts.append("higher pitch than usual")
-            elif p.pitch_vs_normal_st <= -3.0:
-                desc_parts.append("lower pitch than usual")
-        u.prosody_summary = ", ".join(desc_parts)
-
-    stage_timings["H7: Prosody"] = round(time.perf_counter() - t0, 2)
-    stage_vram["H7: Prosody"] = {"alloc_mb": 0.0, "reserved_mb": 0.0}
+    def _prosody():
+        spans_to_analyse = [(u.start, u.end, u.speaker) for u in utterances]
+        for u, p in zip(utterances, analyse_prosody(y_voc, 16000, spans_to_analyse)):
+            u.pitch_hz = p.pitch_hz
+            u.pitch_vs_normal_st = p.pitch_vs_normal_st
+            u.loudness_db = p.loudness_db
+            u.loudness_vs_normal_db = p.loudness_vs_normal_db
+            desc_parts = []
+            if p.loudness_vs_normal_db is not None:
+                if p.loudness_vs_normal_db >= 4.0:
+                    desc_parts.append("louder than usual")
+                elif p.loudness_vs_normal_db <= -4.0:
+                    desc_parts.append("quieter than usual")
+            if p.pitch_vs_normal_st is not None:
+                if p.pitch_vs_normal_st >= 3.0:
+                    desc_parts.append("higher pitch than usual")
+                elif p.pitch_vs_normal_st <= -3.0:
+                    desc_parts.append("lower pitch than usual")
+            u.prosody_summary = ", ".join(desc_parts)
+        # emotion only counts when it is unusual for the speaker and the voice agrees
+        if mode == "heavy":
+            calibrate_emotions(utterances)
+        else:
+            for u in utterances:
+                u.emotion_confident = False
+    stage("H7: Prosody", _prosody)
 
     # 11. H8 Meaning, Roles & Scene Grouping (LLM Pass)
-    t0 = time.perf_counter()
-    scenes = process_narrative_pass(
+    scenes = stage("H8: Narrative LLM", lambda: process_narrative_pass(
         utterances=utterances,
         events=sound_events,
         music_moods=music_moods,
         preferred_model=preferred_llm_model,
-    )
-    alloc, res = _get_vram_mb()
-    stage_vram["H8: Narrative LLM"] = {"alloc_mb": alloc, "reserved_mb": res}
-    _clear_gpu()
-    stage_timings["H8: Narrative LLM"] = round(time.perf_counter() - t0, 2)
+    ))
 
     total_wall_time = round(time.perf_counter() - start_time_wall, 2)
 
@@ -288,6 +342,7 @@ def run_hearing_pipeline(
         "num_speakers": len(set(t.speaker for t in turns)),
         "speakers_found": list(set(t.speaker for t in turns)),
         "num_utterances": len(utterances),
+        "num_whisper_pieces": n_raw,
         "num_scenes": len(scenes),
         "num_events": len(sound_events),
         "stage_timings": stage_timings,

@@ -22,6 +22,14 @@ const STAGES = [["download", "Download"], ["transcribe", "Transcribe"], ["detect
 let savedDraft = {};
 try { savedDraft = JSON.parse(localStorage.getItem("clip_draft") || "{}"); } catch(e){}
 const S = { jobs: [], sys: null, campaigns: [], accounts: [], bounties: [], scheduleQueue: [], route: "new", arg: null, focus: 0, clipFilter: "all", draft: savedDraft, liveSens: localStorage.getItem("clip_live_sens") || "2.2", liveQual: localStorage.getItem("clip_live_qual") || "data_saver" };
+/* Live clipper sensitivity. The engine's own default is 2.2, so that is "Normal". */
+const LIVE_SENS = [["1.6", "Loose (1.6)"], ["2.2", "Normal (2.2)"], ["2.5", "Picky (2.5)"]];
+function nearestSens(v) {
+  const x = parseFloat(v);
+  if (!isFinite(x)) return "2.2";
+  return LIVE_SENS.reduce((best, [k]) => Math.abs(parseFloat(k) - x) < Math.abs(parseFloat(best) - x) ? k : best, "2.2");
+}
+
 window.S = S;
 
 /* ---------------- polling ---------------- */
@@ -53,7 +61,7 @@ async function refresh() {
     if (bClips) bClips.textContent = (vClipsCount + lClipsCount) || "";
 
     const bSched = $("#b-schedule"); if (bSched) bSched.textContent = (qPosts || []).length || "";
-    const bBounties = $("#b-bounties"); if (bBounties && S.bounties) bBounties.textContent = S.bounties.filter(b => b.status === "HOT").length ? "HOT" : "";
+    const bBounties = $("#b-bounties"); if (bBounties && S.bounties) bBounties.textContent = S.bounties.filter(b => b.status === "HOT" && !b.example).length ? "HOT" : "";
     if (S.route === "queue") updateQueueLive();
     if (S.route === "clips") updateClipsLive();
     if (S.route === "schedule" && !document.activeElement.matches("input,textarea,select")) renderSchedule(false);
@@ -119,6 +127,23 @@ function detectSourceType(url, mode = "auto") {
   return isLiveUrl(url) ? "live" : "video";
 }
 
+// restored: the queue list uses these (they were deleted by mistake, which blanked the Queue page)
+function statusChip(j) {
+  const m = { RUNNING: "ac", QUEUED: "", PAUSED: "warn", AWAITING_SELECTION: "hot", COMPLETED: "ok", FAILED: "bad", CANCELLED: "bad", INTERRUPTED: "warn" };
+  const label = j.status === "AWAITING_SELECTION" ? "Needs review" : j.status.toLowerCase();
+  return `<span class="chip ${m[j.status] || ""}">${label}</span>`;
+}
+function progressLine(j) {
+  const now = Date.now() / 1000;
+  const inStep = j.stage_started ? now - j.stage_started : 0;
+  const quiet = j.heartbeat ? now - j.heartbeat : 0;
+  const parts = [`<b style="color:var(--ac)">${esc(j.stage_details || j.status_message || "Working")}</b>`];
+  if (inStep > 0) parts.push(`${fmt(inStep)} in this step`);
+  if (j.eta_seconds) parts.push(`about ${fmt(j.eta_seconds)} left in this step`);
+  else if (inStep > 0) parts.push(`working out time left…`);
+  if (quiet > 90) parts.push(`<span style="color:var(--warn)">no update for ${fmt(quiet)}</span>`);
+  return `<span data-live="${j.id}">${parts.join(" · ")}</span>`;
+}
 function getLiveStatusChip(status, running) {
   if (status === 'completed') return '<span class="chip ok">✅ STREAM FINISHED (100%)</span>';
   if (!running && status !== 'draining') return '<span class="chip">stopped</span>';
@@ -1201,6 +1226,10 @@ function openStudioEditor(clip) {
     idx,
     fn,
     start: startSec,
+    // the range of footage currently loaded in the players (changes after 'Preview new range')
+    mediaStart: startSec,
+    mediaEnd: endSec,
+    captionShift: 0,
     end: endSec,
     duration: Math.max(1, endSec - startSec),
     layout: (clip.layout || "split").toLowerCase(),
@@ -1473,8 +1502,12 @@ function openStudioEditor(clip) {
               <input type="number" id="inp-end-sec" step="0.1" value="${E.end.toFixed(2)}" style="width:78px;padding:4px 8px;font-size:12px">
               <button class="btn sm ghost" id="btn-end-plus">+0.5s</button>
             </div>
-            <span class="small muted mono" id="ed-active-range-txt">${fmt(E.start)} → ${fmt(E.end)}</span>
+            <div class="row" style="gap:8px;align-items:center">
+              <button class="btn sm" id="btn-preview-range" style="display:none" title="Load the footage of the new start/end so you can see it before re-making">▶ Preview new range</button>
+              <span class="small muted mono" id="ed-active-range-txt">${fmt(E.start)} → ${fmt(E.end)}</span>
+            </div>
           </div>
+          <div class="small muted" id="ed-filmstrip-note" style="margin-top:4px;display:none"></div>
         </div>
 
         <!-- SECTION 3: CAPTIONS, STYLE & PLACEMENT -->
@@ -1609,59 +1642,85 @@ function initEditorPlayback(E, modal) {
   const capText = $("#caption-preview-text", modal);
   const emojiBubble = $("#caption-emoji-bubble", modal);
 
+  // ONE clock drives the editor. With Live Crop on, the picture you see is drawn from the
+  // source video, so the source is the clock and the hidden rendered clip stays paused (it
+  // used to play too, and the two decoders kept re-seeking each other: that was the lag).
+  // With Live Crop off you watch the rendered clip, so it is the clock and the source follows.
+  const master = () => (E.isLiveCropActive !== false && vSrc) ? vSrc : vVert;
+  const follower = () => (master() === vSrc ? vVert : vSrc);
+  E.getTime = () => (master() ? (master().currentTime || 0) : 0);
+  E.seekTo = (t) => {
+    const m = master();
+    if (!m) return;
+    m.currentTime = Math.max(0, t);
+    const f = follower();
+    if (f) { try { f.currentTime = m.currentTime; } catch (e) {} }
+  };
+
   const updatePlayBtn = () => {
-    if (playBtn && vVert) {
-      playBtn.textContent = vVert.paused ? "▶ Play" : "⏸ Pause";
-    }
+    const m = master();
+    if (playBtn && m) playBtn.textContent = m.paused ? "▶ Play" : "⏸ Pause";
   };
 
   const togglePlayback = async () => {
-    if (!vVert) return;
+    const m = master();
+    if (!m) return;
     try {
-      if (vVert.paused) {
-        if (vSrc) {
+      if (m.paused) {
+        if (m === vVert && vSrc) {
+          // the source panel follows along when you watch the rendered clip
           vSrc.muted = true;
-          if (Math.abs(vSrc.currentTime - vVert.currentTime) > 0.04) {
-            vSrc.currentTime = vVert.currentTime;
-          }
+          if (Math.abs(vSrc.currentTime - vVert.currentTime) > 0.1) vSrc.currentTime = vVert.currentTime;
+          vSrc.play().catch(() => {});
         }
-        await vVert.play();
-        if (vSrc && vSrc.paused) {
-          try { await vSrc.play(); } catch(e){}
-        }
+        await m.play();
       } else {
-        vVert.pause();
-        if (vSrc && !vSrc.paused) vSrc.pause();
-        if (vSrc) vSrc.currentTime = vVert.currentTime;
+        m.pause();
+        const f = follower();
+        if (f && !f.paused) f.pause();
       }
-    } catch(err) {
+    } catch (err) {
       console.warn("Playback error:", err);
-      vVert.muted = true;
-      try { 
-        await vVert.play(); 
-        if (vSrc && vSrc.paused) await vSrc.play();
-      } catch(e2){}
+      m.muted = true;
+      try { await m.play(); } catch (e2) {}
     }
     updatePlayBtn();
     if (typeof E.renderLivePreview === "function") E.renderLivePreview();
   };
+  E.togglePlayback = togglePlayback;
+
+  // Called when Live Crop is switched on/off: hand the clock over without a jump
+  E.switchClock = (wasLive) => {
+    const oldM = (wasLive !== false && vSrc) ? vSrc : vVert;
+    const newM = master();
+    if (!oldM || !newM || oldM === newM) { updatePlayBtn(); return; }
+    const playing = !oldM.paused;
+    const t = oldM.currentTime || 0;
+    oldM.pause();
+    newM.currentTime = t;
+    if (newM === vVert && vSrc) { vSrc.currentTime = t; if (playing) vSrc.play().catch(() => {}); }
+    if (playing) newM.play().catch(() => {});
+    updatePlayBtn();
+  };
 
   if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
-  if (vVert) {
-    vVert.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
-    vVert.addEventListener("play", updatePlayBtn);
-    vVert.addEventListener("pause", updatePlayBtn);
-    vVert.addEventListener("playing", updatePlayBtn);
-  }
-  if (vSrc) {
-    vSrc.muted = true;
+  for (const v of [vVert, vSrc]) {
+    if (!v) continue;
+    v.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
+    v.addEventListener("play", updatePlayBtn);
+    v.addEventListener("pause", updatePlayBtn);
+    v.addEventListener("playing", updatePlayBtn);
   }
 
-  if (muteBtn && vVert) {
+  if (muteBtn) {
     muteBtn.onclick = (e) => {
       e.stopPropagation();
-      vVert.muted = !vVert.muted;
-      muteBtn.textContent = vVert.muted ? "🔊 Unmute" : "🔇 Mute";
+      // sound always comes from the rendered clip when it is the clock, else from the source
+      const m = master();
+      m.muted = !m.muted;
+      const f = follower();
+      if (f) f.muted = true;
+      muteBtn.textContent = m.muted ? "🔊 Unmute" : "🔇 Mute";
     };
   }
 
@@ -1717,153 +1776,97 @@ function initEditorPlayback(E, modal) {
 
   E.renderCaptionForTime = renderCaptionForTime;
 
-  // 60 FPS render & playhead sync loop
+  // Render & playhead loop, driven by the master clock only
   let rafSyncId = null;
+  const tick = (m) => {
+    const t = m.currentTime || 0;
+    if (m === vVert && vSrc && !vSrc.paused) {
+      // the follower may lag a little; only jump when it is clearly off (no seek storms)
+      const drift = vSrc.currentTime - t;
+      if (Math.abs(drift) > 0.75) vSrc.currentTime = t;
+    }
+    if (E.isLiveCropActive !== false && typeof E.renderLivePreview === "function") E.renderLivePreview();
+    if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.mediaStart + t);
+    renderCaptionForTime(t + (E.captionShift || 0));
+  };
   const syncLoop = () => {
-    if (vVert && !vVert.paused && !vVert.ended) {
-      if (vSrc) {
-        const drift = vSrc.currentTime - vVert.currentTime;
-        if (Math.abs(drift) > 0.35) {
-          vSrc.currentTime = vVert.currentTime;
-        } else if (drift > 0.05) {
-          vSrc.playbackRate = 0.95;
-        } else if (drift < -0.05) {
-          vSrc.playbackRate = 1.05;
-        } else if (vSrc.playbackRate !== 1.0) {
-          vSrc.playbackRate = 1.0;
-        }
-      }
-
-      if (E.isLiveCropActive && typeof E.renderLivePreview === "function") {
-        E.renderLivePreview();
-      }
-
-      if (typeof E.updatePlayhead === "function") {
-        E.updatePlayhead(E.start + (vVert.currentTime || 0));
-      }
-
-      const t = vVert.currentTime || 0;
-      renderCaptionForTime(t);
-
+    const m = master();
+    if (m && !m.paused && !m.ended) {
+      tick(m);
       rafSyncId = requestAnimationFrame(syncLoop);
     } else {
       rafSyncId = null;
     }
   };
-
-  const startSyncLoop = () => {
-    if (!rafSyncId) rafSyncId = requestAnimationFrame(syncLoop);
-  };
+  const startSyncLoop = () => { if (!rafSyncId) rafSyncId = requestAnimationFrame(syncLoop); };
   const stopSyncLoop = () => {
-    if (rafSyncId) {
-      cancelAnimationFrame(rafSyncId);
-      rafSyncId = null;
-    }
-    if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-    if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
+    if (rafSyncId) { cancelAnimationFrame(rafSyncId); rafSyncId = null; }
+    const m = master();
+    if (m) tick(m);
   };
 
-  if (vVert) {
-    vVert.addEventListener("play", startSyncLoop);
-    vVert.addEventListener("playing", startSyncLoop);
-    vVert.addEventListener("pause", stopSyncLoop);
-    vVert.addEventListener("ended", stopSyncLoop);
-
-    vVert.ontimeupdate = () => {
-      const cur = E.start + (vVert.currentTime || 0);
-      if (timeDisp) timeDisp.textContent = `${fmt(cur)} / ${fmt(E.end)}`;
-
-      if (!rafSyncId) {
-        if (typeof E.updatePlayhead === "function") {
-          E.updatePlayhead(cur);
-        }
-        if (E.isLiveCropActive && typeof E.renderLivePreview === "function") {
-          E.renderLivePreview();
-        }
-        renderCaptionForTime(vVert.currentTime || 0);
-      }
-
-      // Emoji Sync
-      const t = vVert.currentTime || 0;
+  const isMaster = (ev) => ev.target === master();
+  for (const v of [vVert, vSrc]) {
+    if (!v) continue;
+    v.addEventListener("play", (ev) => { if (isMaster(ev)) startSyncLoop(); });
+    v.addEventListener("playing", (ev) => { if (isMaster(ev)) startSyncLoop(); });
+    v.addEventListener("pause", (ev) => {
+      if (!isMaster(ev)) return;
+      stopSyncLoop();
+      const f = follower();
+      if (f && !f.paused) f.pause();
+      updatePlayBtn();
+    });
+    v.addEventListener("timeupdate", (ev) => {
+      if (!isMaster(ev)) return;
+      const t = v.currentTime || 0;
+      if (timeDisp) timeDisp.textContent = `${fmt(E.mediaStart + t)} / ${fmt(E.mediaEnd)}`;
+      if (!rafSyncId) tick(v);
       if (emojiBubble) {
-        let matchedEmoji = null;
+        let emo = null;
         if (E.emojiEvents && E.emojiEvents.length > 0) {
-          const ev = E.emojiEvents.find(e => t >= e.start && t <= e.end);
-          if (ev && ev.emoji) matchedEmoji = ev.emoji;
+          const ev2 = E.emojiEvents.find(e => t >= e.start && t <= e.end);
+          if (ev2 && ev2.emoji) emo = ev2.emoji;
         }
-        if (!matchedEmoji && capText && capText.textContent) {
-          matchedEmoji = detectEmojiForText(capText.textContent);
-        }
-        if (matchedEmoji) {
-          if (emojiBubble.textContent !== matchedEmoji || emojiBubble.style.display === "none") {
-            emojiBubble.textContent = matchedEmoji;
+        if (!emo && capText && capText.textContent) emo = detectEmojiForText(capText.textContent);
+        if (emo) {
+          if (emojiBubble.textContent !== emo || emojiBubble.style.display === "none") {
+            emojiBubble.textContent = emo;
             emojiBubble.style.display = "block";
           }
         } else {
           emojiBubble.style.display = "none";
         }
       }
-    };
-
-    vVert.onseeking = () => {
+    });
+    v.addEventListener("seeking", (ev) => {
+      if (!isMaster(ev)) return;
       activeCardIndex = -1;
-      renderCaptionForTime(vVert.currentTime || 0, true);
-      if (vSrc) vSrc.currentTime = vVert.currentTime;
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
-    };
-    vVert.onseeked = () => {
-      if (vSrc) vSrc.currentTime = vVert.currentTime;
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
-    };
-    vVert.onpause = () => {
-      stopSyncLoop();
-      if (vSrc && !vSrc.paused) vSrc.pause();
-      if (vSrc) vSrc.currentTime = vVert.currentTime;
-      updatePlayBtn();
-    };
-    vVert.onended = () => {
-      stopSyncLoop();
+      renderCaptionForTime(v.currentTime || 0, true);
+      const f = follower();
+      if (f && Math.abs(f.currentTime - v.currentTime) > 0.1) { try { f.currentTime = v.currentTime; } catch (e) {} }
+    });
+    v.addEventListener("seeked", (ev) => { if (isMaster(ev)) tick(v); });
+    v.addEventListener("loadeddata", () => { if (typeof E.renderLivePreview === "function") E.renderLivePreview(); });
+    v.addEventListener("ended", (ev) => {
+      if (!isMaster(ev)) return;
       activeCardIndex = -1;
       renderCaptionForTime(0, true);
-      if (vSrc) {
-        vSrc.currentTime = 0;
-        if (!vVert.paused) vSrc.play().catch(()=>{});
-      }
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start);
-    };
-
-    // Auto-start muted playback synchronously
-    vVert.muted = true;
-    vVert.play().then(() => {
-      if (vSrc) {
-        vSrc.currentTime = vVert.currentTime;
-        vSrc.play().catch(()=>{});
-      }
-      startSyncLoop();
-      updatePlayBtn();
-    }).catch(() => {
-      updatePlayBtn();
+      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.mediaStart);
     });
   }
 
-  if (vSrc) {
-    vSrc.muted = true;
-    vSrc.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
-    vSrc.onseeking = () => {
-      if (vVert && vVert.paused && Math.abs(vVert.currentTime - vSrc.currentTime) > 0.04) {
-        vVert.currentTime = vSrc.currentTime;
-      }
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-    };
-    vSrc.onseeked = () => {
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-    };
-    vSrc.onloadeddata = () => {
-      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
-    };
+  // Start muted autoplay on the clock only
+  if (vVert) vVert.muted = true;
+  if (vSrc) vSrc.muted = true;
+  const m0 = master();
+  if (m0) {
+    if (m0 !== vVert && vVert) vVert.pause();
+    m0.play().then(() => {
+      if (m0 === vVert && vSrc) { vSrc.currentTime = vVert.currentTime; vSrc.play().catch(() => {}); }
+      startSyncLoop();
+      updatePlayBtn();
+    }).catch(() => updatePlayBtn());
   }
 }
 
@@ -1884,8 +1887,9 @@ function initCaptionDragAndSnap(E, modal) {
   const sx = phoneW / 1080, sy = phoneH / 1920;
 
   // Asynchronously fetch exact ASS dialogue lines & emoji events from server if available
+  E.reloadCaptions = () => {
   if (E.clip && E.clip.ass_path) {
-    fetch(media(E.clip.ass_path))
+    fetch(media(E.clip.ass_path, Date.now()))
       .then(res => res.text())
       .then(assContent => {
         const parsed = parseAssCaptions(assContent);
@@ -1897,15 +1901,14 @@ function initCaptionDragAndSnap(E, modal) {
             updateCapDisplay();
           }
           if (typeof E.renderCaptionForTime === "function") {
-            const vVert = $("#studio-vert-video", modal);
-            E.renderCaptionForTime(vVert ? (vVert.currentTime || 0) : 0, true);
+            E.renderCaptionForTime(E.getTime ? E.getTime() : 0, true);
           }
         }
       })
       .catch(() => {});
 
     const emojiPath = E.clip.ass_path.replace(/\.ass$/, ".emoji.json");
-    fetch(media(emojiPath))
+    fetch(media(emojiPath, Date.now()))
       .then(res => res.json())
       .then(events => {
         if (Array.isArray(events) && events.length > 0) {
@@ -1920,6 +1923,8 @@ function initCaptionDragAndSnap(E, modal) {
       })
       .catch(() => {});
   }
+  };
+  E.reloadCaptions();
 
   const updateCapDisplay = (isSnapped = false) => {
     const px = E.captionX * sx;
@@ -2047,6 +2052,7 @@ function initCaptionDragAndSnap(E, modal) {
     }
     if (!E.isLiveCropActive) {
       E.isLiveCropActive = true;
+      if (E.switchClock) E.switchClock(false);
       const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
       if (btnToggleLiveCrop) {
         btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
@@ -2128,8 +2134,7 @@ function initCaptionDragAndSnap(E, modal) {
     try { capBox.releasePointerCapture(e.pointerId); } catch(err){}
     updateCapDisplay(false);
     if (typeof E.renderCaptionForTime === "function") {
-      const vVert = $("#studio-vert-video", modal);
-      E.renderCaptionForTime(vVert ? (vVert.currentTime || 0) : 0, true);
+      E.renderCaptionForTime(E.getTime ? E.getTime() : 0, true);
     }
   };
   capBox.onpointerup = endDrag;
@@ -2197,7 +2202,9 @@ function initCropZonesEditor(E, modal) {
 
   if (btnToggleLiveCrop) {
     btnToggleLiveCrop.onclick = () => {
-      E.isLiveCropActive = !E.isLiveCropActive;
+      const wasLive = E.isLiveCropActive !== false;
+      E.isLiveCropActive = !wasLive;
+      if (E.switchClock) E.switchClock(wasLive);
       updateLiveCropButton();
       E.showOverlayBox = E.isLiveCropActive;
       const togBtn = $("#btn-toggle-overlay", modal);
@@ -2484,6 +2491,7 @@ function initCropZonesEditor(E, modal) {
       }
       if (!E.isLiveCropActive) {
         E.isLiveCropActive = true;
+        if (E.switchClock) E.switchClock(false);
         updateLiveCropButton();
       }
       boxEl.setPointerCapture(e.pointerId);
@@ -2659,9 +2667,9 @@ function initTimelineTrimScrubber(E, modal) {
   const spanInfo = $("#ed-span-info", modal);
   const vVert = $("#studio-vert-video", modal);
 
-  // Generate 16 filmstrip preview frames
-  const thumbUrl = E.posterMedia;
-  thumbsWrap.innerHTML = Array(16).fill(0).map(() => `<img src="${thumbUrl}" class="filmstrip-frame" alt="">`).join("");
+  // Filmstrip placeholders first, real frames once the server has grabbed them
+  thumbsWrap.innerHTML = Array(16).fill(0).map(() => `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
+  E.editorRef = () => (E.isLive ? { live: E.fn } : { job_id: E.jid, idx: E.idx });
 
   // 20-Minute window: 10 minutes (600s) before start, and 10 minutes (600s) after end
   // ...but never past the end of what was actually captured / downloaded
@@ -2671,6 +2679,20 @@ function initTimelineTrimScrubber(E, modal) {
   const totalSpan = Math.max(30, tMax - tMin);
 
   spanInfo.textContent = `20-Min Stream Window: ${fmt(tMin)} → ${fmt(tMax)}`;
+
+  api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: tMin, end: tMax, n: 16 } })
+    .then(r => {
+      if (!r || !Array.isArray(r.frames)) return;
+      thumbsWrap.innerHTML = r.frames.map(f => f
+        ? `<img src="${media(f)}" class="filmstrip-frame" alt="" loading="lazy">`
+        : `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
+      const note = $("#ed-filmstrip-note", modal);
+      if (note && r.source !== "full") {
+        note.style.display = "block";
+        note.textContent = "Only the clip itself is on this PC, so frames outside it are blank. Extending still works: Preview or Re-Make downloads that part.";
+      }
+    })
+    .catch(() => {});
 
   const renderTrim = () => {
     const pStart = ((E.start - tMin) / totalSpan) * 100;
@@ -2691,8 +2713,41 @@ function initTimelineTrimScrubber(E, modal) {
     inpStart.value = E.start.toFixed(2);
     inpEnd.value = E.end.toFixed(2);
     rangeTxt.textContent = `${fmt(E.start)} → ${fmt(E.end)}`;
+    const pv = $("#btn-preview-range", modal);
+    if (pv) pv.style.display = (Math.abs(E.start - E.mediaStart) > 0.05 || Math.abs(E.end - E.mediaEnd) > 0.05) ? "" : "none";
   };
   renderTrim();
+
+  // Load the footage of the new range into the source player (live crop draws from it)
+  const pvBtn = $("#btn-preview-range", modal);
+  if (pvBtn) pvBtn.onclick = async () => {
+    const s0 = E.start, e0 = E.end;
+    pvBtn.disabled = true;
+    pvBtn.textContent = "⏳ Loading footage…";
+    try {
+      const r = await api("/api/editor/preview", { method: "POST", body: { ...E.editorRef(), start: s0, end: e0 } });
+      const vSrc = $("#crop-source-player", modal);
+      if (!vSrc || !r || !r.path) throw new Error("no preview");
+      // captions were timed for the old start: shift them so words still land on the right frames
+      E.captionShift = s0 - (Number(E.clip.start_seconds) || 0);
+      E.mediaStart = s0;
+      E.mediaEnd = e0;
+      if (E.isLiveCropActive === false) {
+        const lc = $("#btn-toggle-live-crop", modal);
+        if (lc) lc.click();   // the rendered clip doesn't contain the new footage
+      }
+      vSrc.src = media(r.path, Date.now());
+      vSrc.load();
+      vSrc.play().catch(() => {});
+      toast(`Showing ${fmt(s0)} → ${fmt(e0)}. Press Save & Re-Make to keep it.`);
+    } catch (err) {
+      toast("Preview failed: " + (err && err.message ? err.message : err));
+    } finally {
+      pvBtn.disabled = false;
+      pvBtn.textContent = "▶ Preview new range";
+      renderTrim();
+    }
+  };
 
   // 1. Playhead positioner and live time bubble
   const bubble = $("#playhead-time-bubble", playhead);
@@ -2703,7 +2758,7 @@ function initTimelineTrimScrubber(E, modal) {
     if (bubble) bubble.textContent = fmt(curT);
   };
   E.updatePlayhead = updatePlayhead;
-  updatePlayhead(E.start + (vVert ? (vVert.currentTime || 0) : 0));
+  updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
 
   // 2. Direct timeline scrubbing & playhead dragging
   let draggingStart = false, draggingEnd = false, draggingRegion = false, draggingPlayhead = false;
@@ -2713,16 +2768,15 @@ function initTimelineTrimScrubber(E, modal) {
     const rect = barWrap.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     const clickTime = tMin + ratio * totalSpan;
-    const clampedAbs = Math.max(E.start, Math.min(E.end, clickTime));
-    const targetOffset = Math.max(0, clampedAbs - E.start);
+    // you can only scrub inside the footage that is loaded in the player
+    const clampedAbs = Math.max(E.mediaStart, Math.min(E.mediaEnd, clickTime));
+    const targetOffset = Math.max(0, clampedAbs - E.mediaStart);
 
-    vVert.currentTime = targetOffset;
-    const vSrc = $("#crop-source-player", modal);
-    if (vSrc) vSrc.currentTime = targetOffset;
+    if (E.seekTo) E.seekTo(targetOffset);
 
     updatePlayhead(clampedAbs);
     if (typeof E.renderCaptionForTime === "function") {
-      E.renderCaptionForTime(targetOffset, true);
+      E.renderCaptionForTime(targetOffset + (E.captionShift || 0), true);
     }
     if (typeof E.renderLivePreview === "function") {
       E.renderLivePreview();
@@ -2802,7 +2856,7 @@ function initTimelineTrimScrubber(E, modal) {
       E.end = newS + dur;
     }
     renderTrim();
-    updatePlayhead(E.start + (vVert ? (vVert.currentTime || 0) : 0));
+    updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
   };
 
   const onPointerUp = (e) => {
@@ -2903,6 +2957,7 @@ function initHookAndPostEditor(E, modal) {
       }
       if (!E.isLiveCropActive) {
         E.isLiveCropActive = true;
+        if (E.switchClock) E.switchClock(false);
         const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
         if (btnToggleLiveCrop) {
           btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
@@ -3222,12 +3277,24 @@ function initRemakeExecution(E, modal) {
 
         // Refresh preview video with cache buster
         const updatedPath = (updatedClip && updatedClip.path) || E.clip.path;
+        const vSrcEl = $("#crop-source-player", modal);
+        if (vSrcEl) {
+          // the rough clip may have been re-cut (new start/end): reload it too
+          vSrcEl.pause();
+          vSrcEl.src = media((updatedClip && updatedClip.rough_path) || E.clip.rough_path || updatedPath, Date.now());
+          vSrcEl.load();
+        }
         vVert.src = media(updatedPath, Date.now());
         vVert.poster = poster(updatedPath, Date.now());
         vVert.load();
         vVert.play().catch(()=>{});
 
         if (updatedClip) Object.assign(E.clip, updatedClip);
+        // the players now hold the re-made range; captions come from the new subtitle file
+        E.mediaStart = E.start;
+        E.mediaEnd = E.end;
+        E.captionShift = 0;
+        if (typeof E.reloadCaptions === "function") E.reloadCaptions();
         refresh();
 
         setTimeout(() => {
@@ -4117,8 +4184,8 @@ async function renderLive(full = true, liveData = null) {
     <div class="row" style="gap:14px;align-items:center;flex-wrap:wrap">
       <span class="lbl" style="margin:0">Sensitivity:</span>
       <div class="seg acc" id="lsens">
-        ${[["2.5", "Picky (Speed / Loud Streams)"], ["2.0", "Normal"], ["1.6", "Loose"]].map(([v, l]) =>
-          `<button data-v="${v}" class="${curSens === v ? "on" : ""}">${l}</button>`
+        ${LIVE_SENS.map(([v, l]) =>
+          `<button data-v="${v}" class="${nearestSens(curSens) === v ? "on" : ""}">${l}</button>`
         ).join("")}
       </div>
       <span class="muted small">"Picky" stops filler clips and strictly waits for screaming, massive reactions, or genuine hype spikes.</span>
@@ -4248,18 +4315,19 @@ async function renderBounties(force = true) {
   S.campaigns = camps;
 
   const bBounties = $("#b-bounties");
-  if (bBounties) bBounties.textContent = bounties.filter(b => b.status === "HOT").length ? "HOT" : "";
+  if (bBounties) bBounties.textContent = bounties.filter(b => b.status === "HOT" && !b.example).length ? "HOT" : "";
+  const examples = bounties.filter(b => b.example).length;
 
   const f = BOUNTIES.filter;
   let filtered = bounties;
-  if (f === "hot") filtered = bounties.filter(b => b.status === "HOT");
+  if (f === "hot") filtered = bounties.filter(b => b.status === "HOT" && !b.example);
   else if (f === "vyro") filtered = bounties.filter(b => b.source === "vyro");
   else if (f === "whop") filtered = bounties.filter(b => b.source === "whop");
   else if (f === "discord") filtered = bounties.filter(b => b.source === "discord");
   else if (f === "cliptech") filtered = bounties.filter(b => b.source === "cliptech");
   else if (f === "linked") filtered = bounties.filter(b => b.assigned_account_id);
 
-  const totalPool = bounties.reduce((acc, b) => {
+  const totalPool = bounties.filter(b => !b.example).reduce((acc, b) => {
     const m = (b.pool_size || "").match(/\$([\d,]+)/);
     return acc + (m ? parseInt(m[1].replace(/,/g, ""), 10) : 0);
   }, 0);
@@ -4268,13 +4336,19 @@ async function renderBounties(force = true) {
   <div class="head">
     <div>
       <h1>Bounties & Creator Rewards</h1>
-      <p>Browse active clipping reward pools from Vyro, Whop, Kick, and Streamer Discords. Link each bounty to your creator account handles so clips post under the right identity.</p>
+      <p>Keep track of clipping reward pools (Vyro, Whop, streamer Discords). Link each one to your creator account so clips post under the right name.</p>
     </div>
     <div class="row" style="gap:8px">
       <button class="btn ${BOUNTIES.adding ? "" : "pri"}" id="bounty-toggle-add">${BOUNTIES.adding ? "✕ Close Form" : "＋ Add Custom Bounty"}</button>
       <a class="btn" href="#schedule">👤 Manage Accounts (${accounts.length})</a>
     </div>
   </div>
+
+  ${examples ? `
+  <div class="card small" style="margin-bottom:14px;border-color:var(--line);background:var(--s1)">
+    <b>${examples} of these are examples, not live data.</b>
+    <span class="muted">Their pay rates and pool sizes are made up. Open the real page and check before you clip for one. Edit a card's figures to make it yours, or delete the ones you don't need.</span>
+  </div>` : ""}
 
   ${!accounts.length ? `
   <div class="card" style="border-color:var(--warn);background:rgba(255,180,0,0.06);margin-bottom:16px">
@@ -4302,7 +4376,7 @@ async function renderBounties(force = true) {
     <div class="seg" id="bounty-filters">
       ${[
         ["all", "All Bounties (" + bounties.length + ")"],
-        ["hot", "🔥 Hot Pools (" + bounties.filter(b => b.status === "HOT").length + ")"],
+        ["hot", "🔥 Hot Pools (" + bounties.filter(b => b.status === "HOT" && !b.example).length + ")"],
         ["vyro", "Vyro ($2.50–$3.00 CPM)"],
         ["discord", "Streamer Discords (Kai/Adin/Speed)"],
         ["whop", "Whop Rewards"],
@@ -4378,14 +4452,14 @@ function bountyCardHtml(b, accounts) {
   const linkedAcc = accounts.find(a => a.id === b.assigned_account_id);
   const isCustom = b.source === "custom" || b.id.startsWith("bounty_");
 
-  return `<div class="bounty-card ${b.status === "HOT" ? "hot" : ""} ${b.assigned_account_id ? "linked" : ""}">
-    <div class="row" style="justify-content:space-between;align-items:flex-start">
-      <div class="row" style="gap:6px;flex-wrap:wrap">
+  return `<div class="bounty-card ${b.status === "HOT" && !b.example ? "hot" : ""} ${b.assigned_account_id ? "linked" : ""}">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap">
+      <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
         <span class="chip ${b.source === "discord" ? "acc" : "ok"}">${esc(b.source_name || b.source)}</span>
-        ${b.status === "HOT" ? '<span class="chip warn">🔥 HOT</span>' : '<span class="chip ok">● ACTIVE</span>'}
+        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">🔥 HOT</span>' : '<span class="chip ok">● ACTIVE</span>'}
         ${b.is_imported ? '<span class="chip ac" title="Imported as local campaign preset">⚡ Campaign Ready</span>' : ""}
       </div>
-      ${isCustom ? `<button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>` : ""}
+      ${isCustom || b.example ? `<button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>` : ""}
     </div>
 
     <div>
@@ -4394,8 +4468,8 @@ function bountyCardHtml(b, accounts) {
     </div>
 
     <div>
-      <div class="bounty-payout">${esc(b.payout_rate)}</div>
-      <div class="bounty-pool">${esc(b.pool_size || "")}${b.budget_remaining ? " · " + esc(b.budget_remaining) : ""}</div>
+      <div class="bounty-payout" ${b.example ? 'style="color:var(--mu)"' : ""}>${esc(b.payout_rate)}</div>
+      <div class="bounty-pool">${b.example ? "Example figures, check the real page" : esc(b.pool_size || "") + (b.budget_remaining ? " · " + esc(b.budget_remaining) : "")}</div>
     </div>
 
     <div class="col" style="gap:6px">
@@ -4555,7 +4629,7 @@ function bindBounties(accounts) {
   $$("[data-del-bounty]").forEach(btn => {
     btn.onclick = async () => {
       const bid = btn.dataset.delBounty;
-      if (!confirm("Delete this custom bounty?")) return;
+      if (!confirm("Delete this bounty?")) return;
       try {
         await api(`/api/bounties/${bid}`, { method: "DELETE" });
         toast("Bounty removed");
@@ -4615,7 +4689,7 @@ async function renderSettings() {
         <span class="muted small">How much of the 16:9 game frame to keep in the gameplay layout. More zoom = bigger on a phone.</span></div>
       <hr>
       <div class="col"><span class="lbl">Live Stream Clipper Sensitivity</span>
-        <div class="seg acc" id="s-livesens">${[["2.5", "Picky (2.5)"], ["2.0", "Normal (2.0)"], ["1.6", "Loose (1.6)"]].map(([v, l]) => `<button data-v="${v}" class="${curLiveSens === v ? "on" : ""}">${l}</button>`).join("")}</div>
+        <div class="seg acc" id="s-livesens">${LIVE_SENS.map(([v, l]) => `<button data-v="${v}" class="${nearestSens(curLiveSens) === v ? "on" : ""}">${l}</button>`).join("")}</div>
         <span class="muted small">Sensitivity for live stream monitoring. Updates running live monitors immediately.</span></div>
       <hr><button class="btn pri" id="s-save">Save settings ✓</button>
     </div>

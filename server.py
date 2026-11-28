@@ -660,6 +660,138 @@ def live_clip_rerender(filename: str, body: Rerender, bg: BackgroundTasks):
     return {"ok": True}
 
 
+# ----------------------------------------------------------------- editor: filmstrip & range preview
+EDITOR_CACHE = os.path.join(ROOT, "downloads", "editor_cache")
+
+
+class EditorRef(BaseModel):
+    job_id: Optional[str] = None
+    idx: Optional[int] = None
+    live: Optional[str] = None          # live clip filename
+    start: float = 0.0
+    end: float = 0.0
+    n: int = 16
+
+
+def _editor_clip(ref: EditorRef):
+    """(clip, job) for a job clip or a live clip."""
+    if ref.live:
+        base = os.path.splitext(os.path.basename(ref.live))[0]
+        found = glob.glob(os.path.join(ROOT, "clips", "live", "*", f"{base}_metadata.json"))
+        if not found:
+            raise HTTPException(404, "Live clip not found")
+        with open(found[0], "r", encoding="utf-8") as f:
+            return json.load(f), None
+    job = _job(ref.job_id or "")
+    clips = job.get("clips", [])
+    if ref.idx is None or not (0 <= ref.idx < len(clips)):
+        raise HTTPException(404, "Clip not found")
+    return clips[ref.idx], job
+
+
+def _full_video_source(clip: Dict[str, Any], job: Optional[Dict[str, Any]]) -> Optional[str]:
+    """A local video covering the whole stream/video (not just the clip), if we have one."""
+    from clipper.pipeline import _is_video_file, _live_buffer_for_clip
+    if clip.get("buffer_file") or (clip.get("filename") or "").startswith("live_"):
+        return _live_buffer_for_clip(clip, 0)
+    for cand in ((job or {}).get("video_path"), clip.get("source_video"), (job or {}).get("vod_input")):
+        if cand and not re.match(r"^https?://", str(cand)):
+            if _is_video_file(cand):
+                return os.path.abspath(cand)
+            alt = os.path.splitext(str(cand))[0] + ".mp4"
+            if _is_video_file(alt):
+                return os.path.abspath(alt)
+    return None
+
+
+def _grab_frame(src: str, t: float, out: str) -> bool:
+    if os.path.isfile(out) and os.path.getsize(out) > 0:
+        return True
+    from clipper.utils import get_ffmpeg_path
+    cmd = [get_ffmpeg_path() or "ffmpeg", "-loglevel", "error", "-y", "-ss", f"{max(0.0, t):.2f}", "-i", src,
+           "-frames:v", "1", "-vf", "scale=192:-2", "-q:v", "6", out]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=30)
+    except Exception:
+        return False
+    return os.path.isfile(out) and os.path.getsize(out) > 0
+
+
+@app.post("/api/editor/filmstrip")
+def editor_filmstrip(ref: EditorRef):
+    """Real frames across [start, end] of the stream for the editor timeline.
+
+    Uses the full source when it is on disk (live recording, local file); otherwise only the
+    clip's own rough cut exists, so frames outside it come back as null."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    clip, job = _editor_clip(ref)
+    n = max(4, min(32, int(ref.n or 16)))
+    t0, t1 = float(ref.start), max(float(ref.start) + 1.0, float(ref.end))
+    full = _full_video_source(clip, job)
+    rough = clip.get("rough_path")
+    c_start = float(clip.get("start_seconds", 0.0))
+    c_end = float(clip.get("end_seconds", c_start))
+    key = hashlib.md5(f"{full or rough}|{os.path.getmtime(full or rough) if (full or rough) and os.path.isfile(full or rough) else 0}".encode()).hexdigest()[:16]
+    d = os.path.join(EDITOR_CACHE, key)
+    os.makedirs(d, exist_ok=True)
+    times = [t0 + (i + 0.5) * (t1 - t0) / n for i in range(n)]
+
+    def one(t):
+        if full:
+            src, at = full, t
+        elif rough and os.path.isfile(rough) and c_start <= t <= c_end:
+            src, at = rough, t - c_start
+        else:
+            return None
+        out = os.path.join(d, f"f_{int(round(t * 10))}.jpg")
+        return out if _grab_frame(src, at, out) else None
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        paths = list(ex.map(one, times))
+    return {"source": "full" if full else ("clip_only" if rough else "none"),
+            "times": [round(t, 2) for t in times],
+            "frames": [os.path.relpath(p, ROOT).replace(os.sep, "/") if p else None for p in paths]}
+
+
+@app.post("/api/editor/preview")
+def editor_preview(ref: EditorRef):
+    """A playable copy of [start, end] (same size as the clip's source) so the editor can show
+    footage you are extending into BEFORE you press Re-Make."""
+    import hashlib
+    clip, job = _editor_clip(ref)
+    start, end = float(ref.start), float(ref.end)
+    if end - start < 1.0 or end - start > 900:
+        raise HTTPException(400, "Range must be between 1 s and 15 min")
+    from clipper.cutter import cut_rough_clip
+    from clipper.downloader import download_video_section, is_url, video_height
+    full = _full_video_source(clip, job)
+    os.makedirs(EDITOR_CACHE, exist_ok=True)
+    tag = hashlib.md5(f"{full or clip.get('path')}|{start:.2f}|{end:.2f}".encode()).hexdigest()[:16]
+    out = os.path.join(EDITOR_CACHE, f"preview_{tag}.mp4")
+    if not (os.path.isfile(out) and os.path.getsize(out) > 1024):
+        try:
+            if full:
+                cut_rough_clip(full, start, end, out, use_cpu=bool((job or {}).get("use_cpu", False)))
+            else:
+                src = (job or {}).get("vod_input") or clip.get("vod_input")
+                if not (src and is_url(src)):
+                    raise HTTPException(409, "The original video isn't on this PC, so new footage can't be previewed.")
+                sec, off = download_video_section(src, start_sec=start, end_sec=end,
+                                                  quality=clip.get("quality", "1080p"), output_dir="downloads")
+                cut_rough_clip(sec, off, off + (end - start), out, use_cpu=bool((job or {}).get("use_cpu", False)))
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Editor preview failed: {e}", exc_info=True)
+            raise HTTPException(500, f"Preview failed: {e}")
+    rough = clip.get("rough_path")
+    if rough and os.path.isfile(rough) and video_height(out) and video_height(rough) and video_height(out) != video_height(rough):
+        # crop boxes are in the rough clip's pixels; a different size would put them in the wrong place
+        logger.warning(f"Preview is {video_height(out)}p but the clip source is {video_height(rough)}p")
+    return {"path": os.path.relpath(out, ROOT).replace(os.sep, "/"), "start": start, "end": end}
+
+
 @app.post("/api/clips/ai-rewrite")
 def ai_rewrite(req: RewriteRequest):
     """Generate viral platform title, description, and hashtags using LLM cascade or fallback."""
