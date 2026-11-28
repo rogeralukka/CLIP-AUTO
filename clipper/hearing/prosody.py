@@ -60,7 +60,6 @@ def segment_prosody(y: np.ndarray, sr: int, start: float, end: float,
 
     rms = librosa.feature.rms(y=seg, frame_length=frame, hop_length=hop, center=True)[0]
     rms_db = 20.0 * np.log10(np.maximum(rms, 1e-6))
-    loud_db = float(np.mean(rms_db)) if len(rms_db) else -120.0
 
     f0 = librosa.yin(seg, fmin=FMIN, fmax=FMAX, sr=sr, frame_length=frame,
                      hop_length=hop, center=True)
@@ -76,6 +75,14 @@ def segment_prosody(y: np.ndarray, sr: int, start: float, end: float,
         spread = float(np.percentile(st, 90) - np.percentile(st, 10))
     else:
         pitch, spread = None, None
+
+    # Measure loudness strictly on voiced frames so silence inside an utterance does not drag it down
+    if np.any(voiced):
+        loud_db = float(np.mean(gate_db[voiced]))
+    elif len(rms_db):
+        loud_db = float(np.mean(rms_db))
+    else:
+        loud_db = -120.0
     return SegmentProsody(start=float(start), end=float(end), speaker=speaker,
                           pitch_hz=pitch, pitch_range_st=spread, loudness_db=loud_db,
                           voiced_ratio=float(voiced.mean()) if n else 0.0)

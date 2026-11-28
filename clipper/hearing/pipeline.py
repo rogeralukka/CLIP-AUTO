@@ -276,14 +276,14 @@ def run_hearing_pipeline(
             u.loudness_vs_normal_db = p.loudness_vs_normal_db
             desc_parts = []
             if p.loudness_vs_normal_db is not None:
-                if p.loudness_vs_normal_db >= 4.0:
+                if p.loudness_vs_normal_db >= 2.5:
                     desc_parts.append("louder than usual")
-                elif p.loudness_vs_normal_db <= -4.0:
+                elif p.loudness_vs_normal_db <= -2.5:
                     desc_parts.append("quieter than usual")
             if p.pitch_vs_normal_st is not None:
-                if p.pitch_vs_normal_st >= 3.0:
+                if p.pitch_vs_normal_st >= 2.0:
                     desc_parts.append("higher pitch than usual")
-                elif p.pitch_vs_normal_st <= -3.0:
+                elif p.pitch_vs_normal_st <= -2.0:
                     desc_parts.append("lower pitch than usual")
             u.prosody_summary = ", ".join(desc_parts)
         # emotion only counts when it is unusual for the speaker and the voice agrees

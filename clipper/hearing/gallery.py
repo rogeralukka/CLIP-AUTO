@@ -172,7 +172,7 @@ def identify_speakers(
                 final_name = "STREAMER"
             streamer_named = True
         else:
-            final_name = f"GUEST_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"GUEST_{guest_idx + 1}"
+            final_name = f"VOICE_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"VOICE_{guest_idx + 1}"
             guest_idx += 1
 
         if final_name in user_names:
@@ -183,5 +183,13 @@ def identify_speakers(
     for t in turns:
         if t.speaker in resolved:
             t.speaker = resolved[t.speaker]
+        else:
+            # Any unmapped speaker (e.g. SPEAKER_0) gets resolved to a final name
+            final_name = f"VOICE_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"VOICE_{guest_idx + 1}"
+            guest_idx += 1
+            if final_name in user_names:
+                final_name = user_names[final_name]
+            resolved[t.speaker] = final_name
+            t.speaker = final_name
 
     return resolved

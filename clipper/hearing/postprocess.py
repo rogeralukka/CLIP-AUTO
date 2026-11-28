@@ -35,7 +35,7 @@ def normalise_emotion_label(label: str) -> str:
 def merge_sentences(
     utterances: List[Utterance],
     max_gap_s: float = 0.8,
-    max_len_s: float = 30.0,
+    max_len_s: float = 12.0,
 ) -> List[Utterance]:
     """Join chopped pieces of one sentence. Returns a new list (inputs untouched)."""
     out: List[Utterance] = []
@@ -68,7 +68,7 @@ def merge_sentences(
 
 
 def _voice_agrees(u: Utterance, emotion: str,
-                  loud_db: float = 3.0, pitch_st: float = 2.0) -> bool:
+                  loud_db: float = 2.5, pitch_st: float = 2.0) -> bool:
     lo = u.loudness_vs_normal_db
     pi = u.pitch_vs_normal_st
     if lo is None and pi is None:

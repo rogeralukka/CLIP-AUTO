@@ -113,9 +113,9 @@ def test_gallery_identification_and_rename(tmp_path):
 
     resolved = identify_speakers(turns, spk_embeddings, gallery_dir=gallery_dir)
     assert resolved["raw_spk_0"] == "SPEED"
-    assert resolved["raw_spk_1"] == "GUEST_A"
+    assert resolved["raw_spk_1"] == "VOICE_A"
     assert turns[0].speaker == "SPEED"
-    assert turns[1].speaker == "GUEST_A"
+    assert turns[1].speaker == "VOICE_A"
 
 
 def test_media_classifier_and_visual_hook():

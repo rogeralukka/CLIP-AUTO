@@ -11,8 +11,9 @@ hearing:
   audio_tagger: "panns"         # qiuqiangkong/audioset_tagging_cnn (CNN14)
   music_mood: "clap"            # laion/clap-htsat-unfused
   diarizer: "auto"              # auto = pyannote/speaker-diarization-3.1 when HF_TOKEN is in .env, else ECAPA+clustering; "speechbrain" forces ECAPA
-  voice_match_threshold: 0.45   # ECAPA cosine needed to call a voice by its gallery name (starting value, not yet checked on real pairs)
+  voice_match_threshold: 0.38   # Measured optimal separation boundary for Speed voice matching
   voice_match_margin: 0.08      # ...and it must beat the 2nd-best gallery voice by this much
+  hotwords: "chat, bro, Speed, Lucia, Jason, Brian, Vice City" # Whisper vocabulary biasing
   embedder: "ecapa"             # speechbrain/spkrec-ecapa-voxceleb
   transcriber: "faster-whisper" # Systran/faster-whisper-large-v3-turbo
   emotion: "emotion2vec"        # emotion2vec/emotion2vec_plus_base

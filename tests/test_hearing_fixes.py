@@ -100,6 +100,33 @@ def test_sad_needs_a_quieter_or_lower_voice():
     assert utts[0].emotion_confident
 
 
+def test_unsupported_high_arousal_emotions_are_not_confident():
+    # 4 lines from M1 review that must NOT be shown
+    utts = [
+        # "happy 1.00, quieter than usual" (00:45:28)
+        U(0, 1, "SPEED", "This is bad Nah I'm done", emotion="happy", emotion_prob=1.0,
+          loudness_vs_normal_db=-3.5, pitch_vs_normal_st=0.0),
+        # "happy 0.97, quieter, lower pitch" (00:24:33)
+        U(2, 3, "SPEED", "So I did that now I got Pick up another gun", emotion="happy", emotion_prob=0.97,
+          loudness_vs_normal_db=-3.2, pitch_vs_normal_st=-2.5),
+        # "angry 0.99, quieter" (00:45:07)
+        U(4, 5, "SPEED", "Just watch Watch me", emotion="angry", emotion_prob=0.99,
+          loudness_vs_normal_db=-3.0, pitch_vs_normal_st=0.0),
+        # "happy 0.88, lower pitch" on "Hello" (00:29:23)
+        U(6, 7, "SPEED", "Hello", emotion="happy", emotion_prob=0.88,
+          loudness_vs_normal_db=0.0, pitch_vs_normal_st=-2.2),
+    ]
+    calibrate_emotions(utts)
+    for u in utts:
+        assert u.emotion_confident is False
+        line = u.format_line()
+        assert u.emotion not in line
+        # raw guess stays in the JSON (emotion_confident=false)
+        d = u.to_dict()
+        assert d["emotion"] in ("happy", "angry")
+        assert d["emotion_confident"] is False
+
+
 # ---------------- voice ID ----------------
 
 def test_one_person_split_into_two_clusters_gets_one_name(tmp_path):
@@ -113,7 +140,7 @@ def test_one_person_split_into_two_clusters_gets_one_name(tmp_path):
             "S2": _unit(rng.standard_normal(192))}
     got = identify_speakers(turns, embs, gallery_dir=str(gal))
     assert got["S0"] == "SPEED" and got["S1"] == "SPEED"
-    assert got["S2"] == "GUEST_A"
+    assert got["S2"] == "VOICE_A"
 
 
 def test_match_needs_a_clear_lead_over_second_voice():
@@ -199,4 +226,4 @@ def test_other_streamers_main_voice_is_streamer_not_guest(tmp_path):
     turns = [SpeakerTurn(0, 60, "S0"), SpeakerTurn(61, 70, "S1")]
     embs = {"S0": _unit(rng.standard_normal(192)), "S1": _unit(rng.standard_normal(192))}
     got = identify_speakers(turns, embs, gallery_dir=str(gal))
-    assert got == {"S0": "STREAMER", "S1": "GUEST_A"}
+    assert got == {"S0": "STREAMER", "S1": "VOICE_A"}
