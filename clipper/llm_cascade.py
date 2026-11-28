@@ -50,14 +50,26 @@ def clean_json_response(raw_text: str) -> str:
     if not raw_text:
         return ""
     text = raw_text.strip()
-    # Strip markdown code blocks
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    # Find outer bracket or brace
-    m = re.search(r"(\[.*\]|\{.*\})", text, re.DOTALL)
-    if m:
-        return m.group(1).strip()
+    
+    # Check for markdown code blocks anywhere in text
+    code_block = re.search(r"```(?:json)?\s*([\{\[].*?[\}\]])\s*```", text, re.DOTALL | re.IGNORECASE)
+    if code_block:
+        return code_block.group(1).strip()
+
+    # Find the last valid JSON object or array (avoids quoted prompt examples)
+    # Search for { ... } or [ ... ]
+    matches = list(re.finditer(r"(\{[\s\S]*\}|\[[\s\S]*\])", text))
+    if matches:
+        # Check from last match to first match for valid JSON parse
+        for m in reversed(matches):
+            candidate = m.group(1).strip()
+            try:
+                json.loads(candidate)
+                return candidate
+            except Exception:
+                pass
+        return matches[-1].group(1).strip()
+
     return text.strip()
 
 
@@ -88,7 +100,7 @@ def call_groq(prompt: str, system_prompt: Optional[str] = None, timeout: float =
                     ],
                     "response_format": {"type": "json_object"},
                     "temperature": 0.2,
-                    "max_tokens": 1024
+                    "max_tokens": 4096
                 },
                 timeout=timeout
             )
@@ -134,7 +146,7 @@ def call_nvidia(prompt: str, system_prompt: Optional[str] = None, timeout: float
                         {"role": "user", "content": prompt}
                     ],
                     "temperature": 0.2,
-                    "max_tokens": 2048
+                    "max_tokens": 4096
                 },
                 timeout=timeout
             )
@@ -179,7 +191,7 @@ def call_gemini(prompt: str, system_prompt: Optional[str] = None, timeout: float
                     "generationConfig": {
                         "responseMimeType": "application/json",
                         "temperature": 0.2,
-                        "maxOutputTokens": 1024
+                        "maxOutputTokens": 4096
                     }
                 },
                 timeout=timeout
@@ -294,10 +306,10 @@ def call_llm_cascade(
         order = [run_gemini, run_groq, run_nvidia, run_ollama]
     elif pref_str and not any(k in pref_str for k in ("auto", "cascade", "default")):
         # User specified local model (e.g. qwen3:14b)
-        order = [run_ollama, run_groq, run_nvidia, run_gemini]
+        order = [run_ollama, run_groq, run_gemini, run_nvidia]
     else:
         # Default Auto Cascade (fastest available first)
-        order = [run_groq, run_nvidia, run_gemini, run_ollama]
+        order = [run_groq, run_gemini, run_nvidia, run_ollama]
 
     for runner in order:
         res, prov_name, latency = runner()

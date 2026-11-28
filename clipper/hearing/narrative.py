@@ -31,13 +31,14 @@ setup | question | answer | joke | punchline | reaction | callback | complaint |
 
 Then group consecutive utterances into SCENES (same topic/action).
 For each scene provide:
-- start_time: float (seconds)
-- end_time: float (seconds)
+- start_time: float (seconds, using the utterance timestamps)
+- end_time: float (seconds, using the utterance timestamps)
 - summary: one concise sentence describing what happens
 - participants: list of speaker names
 - mood: brief mood description (e.g., "tense / shock", "humorous banter", "quiet cutscene")
 
-Output strict JSON only with no markdown or extra commentary:
+Output strictly valid JSON inside a ```json ``` block with NO reasoning, commentary, or text outside the block:
+```json
 {{
   "roles": [
     {{"i": 0, "role": "setup"}},
@@ -53,6 +54,7 @@ Output strict JSON only with no markdown or extra commentary:
     }}
   ]
 }}
+```
 
 Utterances:
 {transcript_lines}
@@ -111,7 +113,7 @@ def process_narrative_pass(
             shown = u.emotion and u.emotion != "neutral" and getattr(u, "emotion_confident", True)
             ev_str = f" ({u.emotion})" if shown else ""
             pros_str = f" [{u.prosody_summary}]" if u.prosody_summary else ""
-            lines.append(f"[{orig_idx}] {u.speaker} ({u.live_media}): \"{u.text}\"{ev_str}{pros_str}")
+            lines.append(f"[{orig_idx}] ({u.start:.1f}s-{u.end:.1f}s) {u.speaker} ({u.live_media}): \"{u.text}\"{ev_str}{pros_str}")
 
         transcript_text = "\n".join(lines)
         prompt = PROMPT_TEMPLATE.format(transcript_lines=transcript_text)
