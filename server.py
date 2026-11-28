@@ -48,6 +48,9 @@ from clipper.social import (  # noqa: E402
 app = FastAPI(title="CLIP AUTO Studio")
 MEDIA_DIRS = [os.path.join(ROOT, d) for d in ("clips", "exports", "downloads", "campaigns")]
 _rerender_lock = threading.Lock()
+# Re-renders queued or running in THIS server process. A "busy" flag saved in a file while the
+# server was stopped would otherwise leave that clip stuck as "rendering" forever.
+_ACTIVE_RERENDERS: set = set()
 _live_sessions: Dict[str, Dict[str, Any]] = {}
 _ollama_thread: Optional[threading.Thread] = None
 
@@ -320,6 +323,8 @@ def jobs():
                 if p:
                     norm_p = os.path.normpath(os.path.abspath(p)).lower()
                     c["assigned_account"] = assigned_map.get(norm_p)
+                if c.get("busy") and f"job:{j.get('id')}:{j.get('clips', []).index(c)}" not in _ACTIVE_RERENDERS:
+                    c["busy"] = False
                 _enrich_clip_crop(c)
     except Exception:
         pass
@@ -480,6 +485,7 @@ def _do_rerender(job_id: str, idx: int, body: Rerender):
                 caption_y=body.caption_y,
                 font_size=body.font_size,
                 source_video=job.get("video_path"),
+                vod_input=job.get("vod_input"),
                 progress_cb=on_progress,
                 **extra_crop
             )
@@ -506,6 +512,7 @@ def _do_rerender(job_id: str, idx: int, body: Rerender):
         def _set(j):
             j["clips"][idx] = new_clip
         mutate_job(job_id, _set)
+        _ACTIVE_RERENDERS.discard(f"job:{job_id}:{idx}")
 
 
 @app.post("/api/jobs/{job_id}/clips/{idx}/rerender")
@@ -520,6 +527,7 @@ def clip_rerender(job_id: str, idx: int, body: Rerender, bg: BackgroundTasks):
         j["clips"][idx]["status_text"] = "Initializing NVENC GPU render..."
         j["clips"][idx].pop("error", None)
     mutate_job(job_id, _busy)
+    _ACTIVE_RERENDERS.add(f"job:{job_id}:{idx}")
     bg.add_task(_do_rerender, job_id, idx, body)
     return {"ok": True}
 
@@ -640,7 +648,10 @@ def live_clip_rerender(filename: str, body: Rerender, bg: BackgroundTasks):
                             c["error"] = str(e)
                             break
                     _live_clips_cache_time = 0.0
+            finally:
+                _ACTIVE_RERENDERS.discard(f"live:{clean_fn}")
 
+    _ACTIVE_RERENDERS.add(f"live:{clean_fn}")
     bg.add_task(_do_live_rerender)
     return {"ok": True}
 
@@ -787,11 +798,33 @@ def _get_clip_creation_time(meta_path: str, meta_data: Optional[Dict[str, Any]] 
         return os.path.getmtime(meta_path)
 
 
+_FRAME_SIZE_CACHE: Dict[str, Any] = {}
+
+
+def _probe_frame_size(src: Optional[str]):
+    """Real picture size of a clip's source (cached: /api/jobs is polled every few seconds)."""
+    if not src or not os.path.isfile(src):
+        return None
+    key = f"{src}|{os.path.getmtime(src)}"
+    if key not in _FRAME_SIZE_CACHE:
+        size = None
+        try:
+            import cv2
+            cap = cv2.VideoCapture(src)
+            w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            cap.release()
+            size = (w, h) if w > 0 and h > 0 else None
+        except Exception:
+            size = None
+        _FRAME_SIZE_CACHE[key] = size
+    return _FRAME_SIZE_CACHE[key]
+
+
 def _enrich_clip_crop(c: Dict[str, Any]) -> None:
     """Ensure clip has exact frame_size, default crop_game, and default crop_cam matching ffmpeg."""
     try:
         fcam = c.get("facecam") or {}
-        frame_size = fcam.get("frame_size") or (1280, 720)
+        frame_size = fcam.get("frame_size") or _probe_frame_size(c.get("rough_path") or c.get("path")) or (1920, 1080)
         src_w, src_h = int(frame_size[0]), int(frame_size[1])
         c["frame_w"] = src_w
         c["frame_h"] = src_h
@@ -813,12 +846,12 @@ def _enrich_clip_crop(c: Dict[str, Any]) -> None:
         if c.get("custom_game"):
             c["crop_game"] = c["custom_game"]
         else:
-            from clipper.cutter import plan_cam_band, _cam_max_scale
+            from clipper.cutter import plan_cam_band, _cam_max_scale, TOP_BAND
             from clipper.facecam import gameplay_crop_avoiding, cam_region
             cams = list(fcam.get("cams") or [])
             cam = cams[0] if cams else None
             rect = cam_region(fcam, cam, src_w, src_h)
-            TOP = 140
+            TOP = TOP_BAND  # must match the renderer, or the box shown != what gets rendered
             cam_max_scale = _cam_max_scale()
             cam_h = plan_cam_band("split", fcam, cam_max_scale)
             game_h = 1920 - TOP - cam_h
@@ -878,6 +911,8 @@ def live_status():
                     with open(meta, "r", encoding="utf-8") as f:
                         c_data = json.load(f)
                         fn = c_data.get("filename") or os.path.basename(meta)
+                        if c_data.get("busy") and f"live:{fn}" not in _ACTIVE_RERENDERS:
+                            c_data["busy"] = False  # left over from a render the server never finished
                         if fn in busy_map:
                             b_busy, b_prog, b_stat = busy_map[fn]
                             c_data["busy"] = b_busy

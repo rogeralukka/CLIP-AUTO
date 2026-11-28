@@ -173,7 +173,8 @@ def get_ytdlp_cmd(input_source: Optional[str] = None, player_client: Optional[st
         cmd.extend(["--js-runtimes", f"node:{node_bin}"])
 
     if input_source and is_youtube(input_source):
-        forced = player_client or load_config().get("download", {}).get("youtube_player_client") or "tv_embedded,android_creator,android"
+        # "" / None = let yt-dlp pick (its default list tracks YouTube changes).
+        forced = player_client or load_config().get("download", {}).get("youtube_player_client")
         if forced:
             cmd.extend(["--extractor-args", f"youtube:player_client={forced}"])
 
@@ -188,8 +189,11 @@ def get_ytdlp_cmd(input_source: Optional[str] = None, player_client: Optional[st
 
 
 # Client sets tried in order when picking where to download a YouTube video from.
-# tv_embedded and android_creator provide full 1080p60 without triggering YouTube's 429 bot-block.
-YOUTUBE_CLIENT_CANDIDATES = ["tv_embedded", "android_creator", "ios_creator", "", "tv", "web_safari", "android_vr", "mweb", "android,web"]
+# "" = yt-dlp's defaults (best choice whenever yt-dlp is up to date). Only clients that exist in
+# current yt-dlp are listed: tv_embedded / android_creator / ios_creator were removed from yt-dlp
+# and are silently skipped, which left only the plain android client (often 360p or blocked).
+_REMOVED_CLIENTS = ("tv_embedded", "android_creator", "ios_creator")
+YOUTUBE_CLIENT_CANDIDATES = ["", "tv", "web_safari", "android_vr", "mweb", "tv_simply", "web_embedded"]
 
 
 def _max_video_height(info: Dict[str, Any], cap: int) -> int:
@@ -217,7 +221,9 @@ def pick_youtube_client(input_source: str, target_height: int = 1080,
     try:
         with open(cache_file, "r", encoding="utf-8") as f:
             c = json.load(f)
-        if c.get("target") == target_height and _time.time() - c.get("at", 0) < 6 * 3600 and c.get("height", 0) > 0:
+        stale_client = any(x in (c.get("client") or "") for x in _REMOVED_CLIENTS)
+        if (not stale_client and c.get("target") == target_height
+                and _time.time() - c.get("at", 0) < 6 * 3600 and c.get("height", 0) > 0):
             return (c.get("client") or None), int(c["height"])
     except Exception:
         pass

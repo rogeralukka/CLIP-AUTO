@@ -551,6 +551,10 @@ def render_pipeline_moments(
             "end_seconds": end_sec,
             "duration": dur,
             "vod_id": (m.get("vod_id") if isinstance(m, dict) else None) or get_vod_id(source_input),
+            # kept so the Studio editor can re-cut a longer range from the same source later
+            "vod_input": source_input,
+            "audio_path": (m.get("audio_path") if isinstance(m, dict) else None),
+            "quality": moment_quality,
             "rough_path": rough_path,
             "ass_path": ass_path,
             "breakdown": m.get("breakdown") if isinstance(m, dict) else None,
@@ -721,59 +725,124 @@ def run_pipeline(
     )
 
 
-def _find_source_media(clip: Dict[str, Any]) -> Optional[str]:
-    """Find the best high-res source video or stream buffer to cut new sections from."""
-    for k in ("video_path", "source_video", "buffer_file"):
-        p = clip.get(k)
-        if p and os.path.isfile(p):
-            return os.path.abspath(p)
+_VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".ts", ".flv")
+_LIVE_NAME = __import__("re").compile(r"^live_([A-Za-z0-9_]+?)_\d{6}_\d+s")
 
-    fn = os.path.basename(clip.get("filename") or clip.get("path") or "").lower()
-    streamer = (clip.get("streamer_name") or "").lower()
 
-    # Match specific live stream buffer
-    lb = os.path.join("downloads", "live_buffer")
-    if os.path.isdir(lb):
-        for entry in os.listdir(lb):
-            buf_dir = os.path.join(lb, entry)
-            if not os.path.isdir(buf_dir):
-                continue
-            ts = os.path.join(buf_dir, "live_stream.ts")
-            if not (os.path.isfile(ts) and os.path.getsize(ts) > 1024 * 1024):
-                continue
-            e_lower = entry.lower()
-            # If streamer name or identifier in filename matches buffer directory
-            if streamer and streamer in e_lower:
-                return os.path.abspath(ts)
-            tokens = fn.replace("-", "_").split("_")
-            for tok in tokens:
-                if len(tok) >= 4 and tok in e_lower:
-                    return os.path.abspath(ts)
+def _is_video_file(path: Optional[str]) -> bool:
+    """True only for an existing file that has a picture (job['video_path'] is often audio-only)."""
+    return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 1024 and video_height(path) > 0
 
-        # Fallback to any active live_stream.ts
-        for root, dirs, files in os.walk(lb):
-            if "live_stream.ts" in files:
-                p = os.path.join(root, "live_stream.ts")
-                if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
-                    return os.path.abspath(p)
 
-    vod_id = clip.get("vod_id")
-    if vod_id:
-        vdir = os.path.join("downloads", vod_id)
-        if os.path.isdir(vdir):
-            for f in os.listdir(vdir):
-                if f.endswith((".mp4", ".mkv", ".ts", ".webm")) and not f.startswith("audio"):
-                    p = os.path.join(vdir, f)
-                    if os.path.isfile(p):
-                        return os.path.abspath(p)
-            sdir = os.path.join(vdir, "sections")
-            if os.path.isdir(sdir):
-                for f in sorted(os.listdir(sdir), reverse=True):
-                    if f.endswith(".mp4"):
-                        p = os.path.join(sdir, f)
-                        if os.path.isfile(p):
-                            return os.path.abspath(p)
-    return None
+def _live_buffer_for_clip(clip: Dict[str, Any], need_until: float) -> Optional[str]:
+    """The live recording that was being written when this clip was made.
+
+    Never guesses: if the stream folder can't be identified uniquely, or no recording in it
+    covers the clip's time, returns None. (Cutting from another stream's buffer, or from a
+    newer recording after the buffer was rotated, gives the wrong footage.)
+    """
+    import re as _re
+    root = os.path.join("downloads", "live_buffer")
+    dirs: List[str] = []
+    if clip.get("buffer_file"):
+        dirs = [os.path.dirname(os.path.abspath(clip["buffer_file"]))]
+    elif clip.get("stream_id"):
+        dirs = [os.path.join(root, clip["stream_id"])]
+    else:
+        m = _LIVE_NAME.match(os.path.basename(clip.get("filename") or clip.get("path") or ""))
+        if m and os.path.isdir(root):
+            short = m.group(1)
+            dirs = [os.path.join(root, d) for d in os.listdir(root)
+                    if os.path.isdir(os.path.join(root, d))
+                    and _re.sub(r"[^a-zA-Z0-9_]", "", d)[:8] == short]
+    dirs = [d for d in dirs if os.path.isdir(d)]
+    if len(dirs) != 1:
+        if len(dirs) > 1:
+            logger.warning(f"Clip {clip.get('filename')}: {len(dirs)} live buffers match; not guessing")
+        return None
+    d = dirs[0]
+    files = [os.path.join(d, f) for f in os.listdir(d)
+             if f == "live_stream.ts" or (f.startswith("live_stream_prev_") and f.endswith(".ts"))]
+    files = [f for f in files if os.path.getsize(f) > 1024 * 1024]
+    created = clip.get("created_at")
+    if created:
+        # the recording active at clip time is the one that was last written at/after that time
+        later = [f for f in files if os.path.getmtime(f) >= float(created) - 120]
+        files = sorted(later, key=os.path.getmtime)[:1]
+    else:
+        files = [f for f in files if os.path.basename(f) == "live_stream.ts"]
+    if not files:
+        return None
+    from .detection import get_media_duration_seconds
+    try:
+        if get_media_duration_seconds(files[0]) + 0.5 < need_until:
+            return None
+    except Exception:
+        return None
+    return os.path.abspath(files[0])
+
+
+def _recut_rough(clip: Dict[str, Any], new_start: float, new_end: float, rough: str, cpu: bool,
+                 source_video: Optional[str] = None, vod_input: Optional[str] = None) -> None:
+    """Make a new rough clip for [new_start, new_end] (stream time). Writes to a temp file first,
+    so a failed cut never destroys the existing rough clip."""
+    cur_start = float(clip.get("start_seconds", 0.0))
+    cur_end = float(clip.get("end_seconds", cur_start + float(clip.get("duration", 30.0))))
+    tmp = os.path.splitext(rough)[0] + ".recut.mp4"
+    if os.path.isfile(tmp):
+        os.remove(tmp)
+
+    def _done():
+        if not (os.path.isfile(tmp) and os.path.getsize(tmp) > 1024):
+            raise RuntimeError("Re-cut produced no video")
+        os.replace(tmp, rough)
+
+    # 1. Shortening only: trim the existing rough clip (no source needed)
+    if new_start >= cur_start - 0.05 and new_end <= cur_end + 0.05 and _is_video_file(rough):
+        off = max(0.0, new_start - cur_start)
+        cut_rough_clip(rough, off, off + (new_end - new_start), tmp, use_cpu=cpu)
+        return _done()
+
+    # 2. An explicit full video file
+    for cand in (source_video, clip.get("source_video")):
+        if _is_video_file(cand):
+            cut_rough_clip(cand, new_start, new_end, tmp, use_cpu=cpu)
+            return _done()
+
+    # 3. Live clip: the stream's own recording
+    is_live = bool(clip.get("buffer_file") or clip.get("stream_id")
+                   or _LIVE_NAME.match(os.path.basename(clip.get("filename") or clip.get("path") or "")))
+    if is_live:
+        buf = _live_buffer_for_clip(clip, new_end)
+        if not buf:
+            raise RuntimeError("The live recording for this clip is gone or doesn't cover that time, "
+                               "so the clip can only be shortened, not extended.")
+        cut_rough_clip(buf, new_start, new_end, tmp, use_cpu=cpu)
+        return _done()
+
+    # 4. URL job: download just that section again (same path as a normal render)
+    src = vod_input or clip.get("vod_input")
+    if src and is_url(src):
+        sec_path, offset = download_video_section(src, start_sec=new_start, end_sec=new_end,
+                                                  quality=clip.get("quality", "1080p"), output_dir="downloads")
+        audio = clip.get("audio_path")
+        if audio and os.path.isfile(audio):
+            fixed = os.path.splitext(sec_path)[0] + "_av.mp4"
+            sec_path, delta = attach_stream_audio(sec_path, audio, new_start - offset, fixed)
+            offset = max(0.0, offset - delta)
+        cut_rough_clip(sec_path, offset, offset + (new_end - new_start), tmp, use_cpu=cpu)
+        return _done()
+
+    # 5. Local file job: the original video next to the audio
+    if src and not is_url(src):
+        local = os.path.abspath(src)
+        if not _is_video_file(local):
+            local = os.path.splitext(local)[0] + ".mp4"
+        if _is_video_file(local):
+            cut_rough_clip(local, new_start, new_end, tmp, use_cpu=cpu)
+            return _done()
+
+    raise RuntimeError("Can't find the original video for this clip, so it can only be shortened, not extended.")
 
 
 _UNSET = object()
@@ -787,6 +856,7 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
                   captions_enabled: bool = True, caption_glow: bool = True, caption_x: Optional[int] = None, caption_y: Optional[int] = None,
                   font_size: Optional[int] = None, custom_cam: Any = _UNSET,
                   custom_game: Any = _UNSET, source_video: Optional[str] = None,
+                  vod_input: Optional[str] = None,
                   progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
     """Re-render ONE finished clip with customized layout, bounding crop zones, timeline trims, and captions."""
     clip_dir = os.path.dirname(clip["path"])
@@ -802,21 +872,10 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
         new_end = new_start + 15.0
     new_duration = round(new_end - new_start, 2)
 
-    # If timeline range adjusted, re-cut rough clip from parent video or trim rough
+    # If the time range changed, make a new rough clip for exactly that range
     time_changed = abs(new_start - cur_start) > 0.05 or abs(new_end - cur_end) > 0.05
     if time_changed:
-        parent_media = source_video or _find_source_media(clip)
-        if parent_media and os.path.isfile(parent_media):
-            cut_rough_clip(parent_media, new_start, new_end, rough, use_cpu=cpu)
-        elif os.path.isfile(rough):
-            # Inward trimming fallback
-            dur_rough = video_duration(rough)
-            if new_start >= cur_start and (new_start - cur_start + new_duration) <= dur_rough + 0.5:
-                offset_s = max(0.0, new_start - cur_start)
-                temp_rough = os.path.join(clip_dir, f"temp_rough_{idx:02d}.mp4")
-                cut_rough_clip(rough, offset_s, offset_s + new_duration, temp_rough, use_cpu=cpu)
-                if os.path.isfile(temp_rough):
-                    os.replace(temp_rough, rough)
+        _recut_rough(clip, new_start, new_end, rough, cpu, source_video=source_video, vod_input=vod_input)
 
     if not os.path.isfile(rough):
         raise FileNotFoundError(f"Rough clip not found: {rough}")
@@ -852,12 +911,16 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
         else:
             facecam_info["custom_game"] = None
 
-    if new_layout in ("auto", "split", "duo", "face", "irl") and not (facecam_info and "cams" in facecam_info) and custom_cam is not _UNSET and custom_cam is not None:
-        facecam_info = detect_facecam(rough)
-        if custom_cam is not None and custom_cam is not _UNSET:
-            facecam_info["custom_cam"] = custom_cam
-        if custom_game is not None and custom_game is not _UNSET:
-            facecam_info["custom_game"] = custom_game
+    # Old clip without cam info and no box drawn by the user: detect the cam now so a cam layout
+    # has something to show. (Skip when the user drew a box, or explicitly removed the cam.)
+    user_removed_cam = custom_cam is None
+    has_user_cam = bool(facecam_info.get("custom_cam"))
+    if (new_layout in ("auto", "split", "duo", "face", "irl") and "cams" not in facecam_info
+            and not has_user_cam and not user_removed_cam):
+        detected = detect_facecam(rough) or {}
+        if facecam_info.get("custom_game"):
+            detected["custom_game"] = facecam_info["custom_game"]
+        facecam_info = detected
 
     new_layout, layout_note = resolve_layout(new_layout, facecam_info, explicit=(layout is not None))
 
@@ -866,7 +929,7 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
         preset = load_preset(preset_name or clip.get("preset") or "classic_yellow")
         c_y = caption_y if caption_y is not None else caption_anchor_y(new_layout, facecam_info)
         make_ass(words if captions_enabled else [], ass, preset=preset, layout=new_layout,
-                 hook_title=new_hook or None,
+                 hook_title=new_hook,  # "" = user removed the hook; don't auto-make one
                  hook_x=hook_x, hook_y=hook_y, hook_font_size=hook_font_size,
                  caption_y=c_y, caption_x=caption_x, font_size=font_size, caption_glow=caption_glow)
         ass_to_use = ass

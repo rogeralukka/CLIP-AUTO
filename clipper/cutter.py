@@ -537,11 +537,6 @@ def render_vertical_clip(
             fcx = x + w / 2.0
             fcy = y + h / 2.0
 
-        if facecam_info and facecam_info.get("custom_cam"):
-            # Direct custom cam crop: exactly the region the user defined in Studio Editor
-            parts = [f"[{src_label}] crop={w}:{h}:{x}:{y},scale={cell_w}:{band_h}:force_original_aspect_ratio=increase:{L},crop={cell_w}:{band_h},setsar=1 [{out}]"]
-            return parts, "src", cell_w, band_h
-
         if full_bleed:
             # Full-bleed framing: crop matching aspect_cell centered on the face to fill the cell edge-to-edge
             cw = min(src_w, max(w, int(round(h * aspect_cell))))
@@ -652,7 +647,9 @@ def render_vertical_clip(
             f"[0:v] crop={crop_w}:{crop_h}:x='{x_expr}':y=0,scale=1080:1920:{L},setsar=1 [v_base]"
         )
     elif active_layout in ("face", "irl"):
-        if facecam_info and facecam_info.get("custom_cam"):
+        # A drawn box is a CAM box: blow it up only for "Facecam only". For IRL/Follow it would
+        # zoom a small (often guessed) corner box up to full screen, so centre on the face instead.
+        if active_layout == "face" and facecam_info and facecam_info.get("custom_cam"):
             c = [int(v) for v in facecam_info["custom_cam"]]
             crop_x, crop_y, crop_w, crop_h = (c[0] - c[0] % 2, c[1] - c[1] % 2, c[2] - c[2] % 2, c[3] - c[3] % 2)
             filter_parts.append(

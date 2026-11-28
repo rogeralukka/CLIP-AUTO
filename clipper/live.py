@@ -859,6 +859,9 @@ class LiveStreamClipper:
                     "transcript": transcript_text,
                     "preset": self.preset_name,
                     "meta_path": meta_file,
+                    # which recording the times refer to (the Studio editor re-cuts from it)
+                    "buffer_file": self.buffer_file,
+                    "stream_id": self.stream_id,
                 }
 
                 with open(meta_file, "w", encoding="utf-8") as f:

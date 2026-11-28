@@ -1181,7 +1181,12 @@ function openStudioEditor(clip) {
 
   const defCam = clip.crop_cam ? [...clip.crop_cam] : (clip.custom_cam ? [...clip.custom_cam] : ((clip.facecam && clip.facecam.cams && clip.facecam.cams[0] && clip.facecam.cams[0].rect) ? [...clip.facecam.cams[0].rect] : (clip.facecam && clip.facecam.padded_box ? [...clip.facecam.padded_box] : [Math.round(frameW * 0.04), Math.round(frameH * 0.05), Math.round(Math.round(frameH * 0.32) * targetCamAspect), Math.round(frameH * 0.32)])));
 
-  const initialFacecam = clip.custom_cam !== undefined ? clip.custom_cam : defCam;
+  // Only pre-fill a cam box when a cam was really found (or drawn before). A guessed box on a
+  // clip with no cam used to be sent back as a "real" cam and could turn Framed/IRL clips
+  // into a zoomed-in corner.
+  const fcInfo = clip.facecam || {};
+  const hasRealCam = !!(clip.custom_cam || (fcInfo.found && ((fcInfo.cams || []).length || fcInfo.face_box)));
+  const initialFacecam = clip.custom_cam !== undefined ? clip.custom_cam : (hasRealCam ? defCam : null);
   const initialGameplay = clip.custom_game !== undefined ? clip.custom_game : defGame;
 
   const hookPos = clip.hook_pos || {};

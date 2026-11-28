@@ -143,10 +143,11 @@ def extract_media_metadata(url: str) -> Dict[str, str]:
 
 
 def fetch_oembed_title(url: str, job_id: str):
+    import urllib.parse
     import urllib.request
     try:
         req = urllib.request.Request(
-            f"https://www.youtube.com/oembed?url={url}&format=json",
+            "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe=""),
             headers={"User-Agent": "Mozilla/5.0"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
