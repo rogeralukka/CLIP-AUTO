@@ -1,0 +1,169 @@
+<USER_REQUEST>
+CLIP AUTO - NEW ENGINE: "HEAR, SEE, UNDERSTAND, THEN CLIP"
+
+Read all of this before starting. git pull first. Don't touch running streams or Live sessions.
+Don't delete any user data (data/ai_feedback.json, data/learning/, clips/).
+Keep the old engine working. The new engine sits behind config `engine: legacy | script`. Default stays `legacy` until I approve the switch.
+
+====================================================================
+0. WHY
+====================================================================
+The current tool clips on loudness, shouting and chat speed, reading one mixed transcript.
+It can't tell who is talking (streamer vs game character vs guest vs song), how they feel, or what is happening on screen. So clips feel random.
+New idea: first UNDERSTAND the video like a human clipper does - mostly by HEARING, plus a LIGHT visual layer - write that understanding down as a timeline "script", and only then pick moments from the script.
+
+====================================================================
+1. GLOBAL RULES (apply to every step)
+====================================================================
+R1 Measure, don't claim. Every speed/VRAM/accuracy number in a report must be measured on this laptop (RTX 5070 Ti 12 GB, Windows 11), or clearly labelled "estimate".
+R2 Every model is a swappable slot in config (e.g. hearing.diarizer: pyannote). No model is hard-wired.
+R3 License table. Keep docs/models.md listing every model: name, exact HF/GitHub id, size, license, commercial use OK (yes/no/unclear), VRAM measured, speed measured. Research-only models are allowed for now (this is a research phase) but must be marked "research-only" in the table and in config. Verify each license from the official model card. Don't guess.
+R4 GPU memory: 12 GB total. Process STAGE BY STAGE over the whole file: load model A, run it over everything, unload, then model B. Never swap models per chunk. Report peak VRAM per stage.
+R5 PyTorch must be a CUDA build that supports RTX 50-series (Blackwell). Check torch.cuda.is_available() and run a real tensor op on the GPU before anything else. If something silently falls back to CPU, report it.
+R6 Secrets (HF token for gated models, API keys) go in .env only. Never commit them.
+R7 No fake data, no placeholder outputs, no "simulated" results. If a model won't install or run, stop and report the exact error plus the alternatives you propose.
+R8 Every milestone: unit tests, full pytest run (3 known env failures OK), commit + push to launch-upgrade, then STOP and send me the milestone report. Don't start the next milestone until I reply.
+R9 Code lives in new packages: clipper/hearing/, clipper/sight/, clipper/script/, clipper/moments/. Thin, readable modules. One CLI per milestone (python -m ...). No one-off scripts like match_qsyo.py.
+R10 Pause the "learning" Phase 2+ plan. Keep data/learning/ as it is; we use the 29 matched Speedy Boykins clips later only as a sanity check, NOT as an answer key.
+
+====================================================================
+2. TEST MATERIAL FOR NOW (already on disk from Phase 1)
+====================================================================
+Use the downloaded audio of stream qSyo5d-dVzA and hwSg39yIBGU. Slices (stream time):
+ S1 qSyo5d-dVzA 1:00:00-1:45:00 (several Speedy clips inside: shower, iguana, road rage, mobility scooter)
+ S2 qSyo5d-dVzA 8:25:00-9:10:00 (cutscene clip + boat blade clip)
+ S3 hwSg39yIBGU 20:45:00-21:00:00 (plane heist + jet engine)
+ S4 qSyo5d-dVzA 6:00:00-6:30:00 (no Speedy clips - a "quiet" control slice)
+For the sight milestone, download ONLY these slices as 480p video with yt-dlp --download-sections.
+I will choose extra test videos (Kai with friends, Among Us lobby, MrBeast video) after the engine is built.
+
+====================================================================
+3. MILESTONE M0 - SETUP (stop and report)
+====================================================================
+- Install everything for M1 and M2; verify GPU per R5.
+- Fill docs/models.md (R3) for every model planned below.
+- Load each model once, run a 30-second sample, and record peak VRAM + time.
+Report: the table, install problems, anything that doesn't fit in 12 GB.
+
+====================================================================
+4. MILESTONE M1 - HEARING ENGINE (the most important part)
+====================================================================
+Input: an audio file (+ optional time range). Output: data/scripts/<video_id>/hearing.jsonl plus a readable hearing.txt.
+Layers, in order:
+
+H1 Split the sound
+ - Separate voices from music/game sound (Demucs htdemucs or better, verify license). Keep both stems for the later layers.
+ - Speech/no-speech regions (VAD) on the vocal stem.
+
+H2 Sound events, every 0.5 s
+ - AudioSet tagger (PANNs CNN14 or BEATs; avoid TensorFlow on Windows): laughter, screaming, crying, gasp, cheering, applause, music, singing, gunshot, explosion, vehicle, crash, crowd, silence. Keep the top classes with probabilities.
+ - Music mood with CLAP text prompts ("tense music", "sad piano", "hype music", "calm music", "horror sound"). Flag "music playing" for copyright.
+
+H3 Who is talking (diarization)
+ - pyannote speaker-diarization (3.1 or newer; gated on HF, needs a token).
+ - Long streams: process in ~10-minute chunks with 30 s overlap, then LINK speakers across chunks with voice fingerprints (ECAPA, SpeechBrain) so "Speaker 2" is the same person all stream long.
+ - Overlapping speech: mark it. If several people talk over each other for >3 s, tag the span "messy" and still record the gist of what was exchanged.
+
+H4 Which voice is who
+ - Voice gallery data/voices/<name>.npy (ECAPA embeddings, several samples per person).
+ - Auto-enroll the main streamer: the dominant close-mic speaker over the first 10-20 minutes of speech. Save as data/voices/<streamer>.npy and reuse on future streams.
+ - Known people get names (Speed, Kai, MrBeast...). Unknown voices get stable labels GUEST_A, GUEST_B, or GAME_VOICE_1, GAME_VOICE_2 for the whole video.
+ - A simple data/voices/names.json lets me rename a label later (e.g. GUEST_A -> Fanum).
+
+H5 Live person vs media voice (streamer/guest on a mic vs game character / video / TTS / song)
+ Audio evidence per speaker turn: close-mic dry sound vs reverb/processed sound, sitting on top of game music or effects, recurring characters, singing/music stem. Combine into a score with the evidence logged ("why we think this is a game voice").
+ Leave a hook for the sight layer (M2) to add evidence. Never DROP game voices: tag them. Many great moments are game dialogue + the streamer's reaction.
+
+H6 What was said
+ - faster-whisper (large-v3-turbo) with word timestamps, run on speech regions, aligned to speaker turns.
+ - Build UTTERANCES (full sentences), each with: speaker label, live/media tag, text, start/end, language.
+
+H7 How it was said
+ - Speech emotion per utterance (emotion2vec+ or better; verify license): angry, happy, sad, fearful, surprised, disgusted, neutral, with probabilities.
+ - Prosody per utterance: loudness and pitch vs that speaker's own normal level, speaking speed. ("Speed is louder than HIS usual", not "loud".)
+
+H8 Meaning and story (LLM pass over the utterance list, ~3-minute windows with overlap, using the existing llm_cascade)
+ For each utterance: role = setup | question | answer | joke | punchline | reaction | callback | complaint | announcement | filler.
+ Then group utterances into SCENES with topic boundaries. Each scene gets: start, end, one-line summary of what is happening, participants, overall mood.
+ The LLM must only use what's in the utterances and events. It must not invent events.
+
+Output format, one JSON object per line, types: event | turn | utterance | scene. Example readable line:
+ 01:12:03.4  SPEED [live, mic] (surprised 0.71, louder than usual) "bro WHAT did she just say"  role=reaction
+ 01:11:58.0  GAME_VOICE_1 [media] (sad 0.64) "you never listened to me"  role=setup   | music: sad piano
+ 01:11:40-01:12:30  SCENE: emotional cutscene, Speed goes quiet then reacts in shock
+
+CLI: python -m clipper.hearing.run <audio-or-video> [--start HH:MM:SS --end HH:MM:SS] [--mode heavy|light]
+
+M1 report (then STOP):
+- Runtime vs audio length per layer, and peak VRAM per layer, for S1-S4.
+- How many speakers were found per slice and what labels they got.
+- 3 excerpts of ~2 minutes each from hearing.txt: one cutscene, one chaotic moment, one quiet moment. I will read them and judge if it really understands what's going on.
+- The known failures you saw (be honest).
+
+====================================================================
+5. MILESTONE M2 - SIGHT LAYER (light) + FUSION
+====================================================================
+Cheap layer, 2 frames per second:
+ - faces + landmarks (YuNet), number of faces/people (license-clean person detector such as RT-DETR or YOLOX; NOT ultralytics/AGPL)
+ - which known person a face is (face gallery data/faces/<name>.npy with SFace; auto-enroll the streamer from the cam)
+ - mouth moving or not, per face (from landmarks)
+ - where the cam/overlay is (reuse facecam.py panel finder)
+ - shot/scene changes (TransNetV2)
+ - gameplay vs real camera vs menu/loading vs cutscene (cutscene: black bars, no HUD)
+ - on-screen text and game subtitles (RapidOCR, every 1 s)
+Description layer, every 5 s AND whenever the cheap layer sees a change:
+ - a vision model (local Qwen2.5-VL-7B / Qwen3-VL via Ollama if it fits, else the cloud cascade) writes one factual line: who/what is on screen, game or real, how many people, known characters, what is happening. No guessing beyond the frame.
+Fusion into the script:
+ - Voice-to-person: if a voice plays while a face's mouth moves, link them. Game subtitles that match the transcript = game voice. Cutscene + no streamer mouth movement = game voice. Update H5 labels with this evidence.
+ - People-count check: voices heard vs people seen; log mismatches.
+Output: data/scripts/<id>/sight.jsonl and the merged script.jsonl / script.txt with [SCREEN] and [AUDIO] parts on each line.
+M2 report (then STOP): runtime/VRAM, 3 merged script excerpts, and how many H5 voice labels changed because of the visuals (with examples).
+
+====================================================================
+6. MILESTONE M3 - MOMENTS FROM THE SCRIPT
+====================================================================
+The judge reads the merged script (scenes + utterances + events + screen lines), never raw loudness.
+For each candidate it must decide like a human clipper:
+ 1. What happened or was said, in ONE concrete sentence ("Speed gets his food stolen by a beggar NPC"). If it can't name a concrete event or exchange, it is not a moment.
+ 2. Would a stranger care: funny, shocking, emotional, wholesome, absurd, conflict, skill, weird game moment, great line. All content types are allowed. A big reaction is NOT required; judge what was said or done in context.
+ 3. Setup and payoff are both inside the clip.
+ 4. It makes sense without the rest of the video. If it needs an earlier setup, it may JOIN pieces (e.g. setup at 1:02:00 + payoff at 1:09:30, skipping the middle) only if the joined result makes sense. Max 3 pieces.
+Boundaries: start at the first utterance/action of the setup; end when the moment resolves or the topic changes, plus a short beat. Snap to utterance and scene edges, never mid-sentence.
+Length: no minimum and no maximum count. Hard cap 6 minutes per clip (config, default 360 s). Clips over 3 minutes get the flag "longer than Shorts limit" (still kept).
+NO cap on number of clips. NO fixed score cutoff. The judge outputs keep/drop + reason; a confidence is used only to order the list.
+Output per moment: id, one-sentence event, type, pieces [(start,end)...], total length, why it works, which script lines support it, confidence, flags.
+Then render with the existing cutter/captions pipeline. Hook title comes from the one-sentence event.
+CLI: python -m clipper.moments.run <script.jsonl>
+M3 report (then STOP): the moment list for S1-S4 with sentences and timestamps, and how many of the Speedy Boykins clips inside S1-S3 we also found (sanity check only). Also list moments we found that Speedy didn't clip, so I can judge them. S4 should give few or none.
+
+====================================================================
+7. MILESTONE M4 - LIVE MODE
+====================================================================
+Non-live videos/VODs: always the full heavy engine.
+Live: 
+ - LIGHT layer in real time on the rolling buffer: VAD, voice fingerprints + online speaker linking, sound events, faster-whisper turbo on speech, cheap sight layer at 2 fps. It only flags "something may be happening".
+ - HEAVY re-check: each flagged span (+/- 3 min) goes through the full engine (H1-H8 + description layer + judge) within a few minutes, and that decides the clip.
+ - After the stream ends: optional full heavy sweep over the whole recording to catch missed moments; dedupe against clips already made.
+Report: does light keep up in real time (measured), delay from moment to finished clip, GPU use during a live run.
+
+====================================================================
+8. MILESTONE M5 - STUDIO
+====================================================================
+- Script viewer: scrollable timeline of the script with speaker colours, scenes, emotions and screen lines; click a line to jump the video there.
+- Moment list: the one-sentence event, length, flags, pieces; keep/skip buttons that log to data/decisions.jsonl (never wiped).
+- Voice/face naming: rename GUEST_A etc. from the UI.
+- Engine switch legacy/script in settings.
+
+====================================================================
+9. DO NOT
+====================================================================
+- Don't clip on loudness, chat speed or screaming alone. They may appear in the script as evidence, never as the trigger.
+- Don't drop game/NPC voices; tag them.
+- Don't invent numbers, benchmarks or repo facts. If you didn't run or open it, say so.
+- Don't add B-roll, sound effects, memes or zoom effects in this project.
+- Don't change Publish, Bounties or the old engine except where integration needs it.
+Start with M0. Stop after each milestone and wait for me.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-21T09:08:44+05:30.
+</ADDITIONAL_METADATA>

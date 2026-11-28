@@ -22,6 +22,7 @@ const STAGES = [["download", "Download"], ["transcribe", "Transcribe"], ["detect
 let savedDraft = {};
 try { savedDraft = JSON.parse(localStorage.getItem("clip_draft") || "{}"); } catch(e){}
 const S = { jobs: [], sys: null, campaigns: [], accounts: [], bounties: [], scheduleQueue: [], route: "new", arg: null, focus: 0, clipFilter: "all", draft: savedDraft, liveSens: localStorage.getItem("clip_live_sens") || "2.2", liveQual: localStorage.getItem("clip_live_qual") || "data_saver" };
+window.S = S;
 
 /* ---------------- polling ---------------- */
 let _lastSocialRefresh = 0;
@@ -41,20 +42,20 @@ async function refresh() {
     S.scheduleQueue = qPosts || [];
     S.accounts = accs || [];
     S.live = live;
-    const running = S.jobs.filter(j => ["RUNNING", "QUEUED"].includes(j.status)).length;
-    const review = S.jobs.filter(j => j.status === "AWAITING_SELECTION").length;
-    const pending = S.jobs.reduce((n, j) => n + (j.clips || []).filter(c => (c.status || "PENDING") === "PENDING").length, 0);
-    $("#b-queue").textContent = running || ""; $("#b-review").textContent = review || ""; $("#b-clips").textContent = pending || "";
+    const runningJobs = S.jobs.filter(j => ["RUNNING", "QUEUED"].includes(j.status)).length;
+    const runningLive = ((live && live.sessions) || []).filter(s => s.running).length;
+    const bQueue = $("#b-queue");
+    if (bQueue) bQueue.textContent = (runningJobs + runningLive) || "";
+
+    const vClipsCount = S.jobs.reduce((n, j) => n + (j.clips || []).length, 0);
+    const lClipsCount = ((live && live.clips) || []).length;
+    const bClips = $("#b-clips");
+    if (bClips) bClips.textContent = (vClipsCount + lClipsCount) || "";
+
     const bSched = $("#b-schedule"); if (bSched) bSched.textContent = (qPosts || []).length || "";
     const bBounties = $("#b-bounties"); if (bBounties && S.bounties) bBounties.textContent = S.bounties.filter(b => b.status === "HOT").length ? "HOT" : "";
-    const bLive = $("#b-live");
-    if (bLive && live) {
-      const activeCount = (live.sessions || []).filter(s => s.running).length;
-      bLive.textContent = activeCount ? `${activeCount} LIVE` : "";
-    }
-    if (S.route === "queue") renderQueue();
+    if (S.route === "queue") updateQueueLive();
     if (S.route === "clips") updateClipsLive();
-    if (S.route === "live") renderLive(false, live);
     if (S.route === "schedule" && !document.activeElement.matches("input,textarea,select")) renderSchedule(false);
     if (S.route === "bounties" && !document.activeElement.matches("input,textarea,select") && !BOUNTIES.adding) renderBounties(false);
   } catch (e) { /* server restarting */ }
@@ -88,63 +89,256 @@ function route() {
   const [r, arg] = (location.hash.slice(1) || "new").split("/");
   S.route = r; S.arg = arg || null; S.focus = 0;
   $$("#nav a").forEach(a => a.classList.toggle("on", a.dataset.page === r));
-  ({ new: renderNew, queue: renderQueue, review: renderReview, clips: renderClips, schedule: () => renderSchedule(true), bounties: () => renderBounties(true), live: renderLive, campaigns: renderCampaigns, settings: renderSettings }[r] || renderNew)();
+  ({
+    new: renderNew,
+    queue: renderQueue,
+    review: () => { location.hash = "#clips"; },
+    clips: renderClips,
+    schedule: () => renderSchedule(true),
+    bounties: () => renderBounties(true),
+    live: () => { S.queueFilter = "live"; location.hash = "#queue"; },
+    campaigns: renderCampaigns,
+    settings: renderSettings
+  }[r] || renderNew)();
 }
 window.addEventListener("hashchange", route);
+
+/* ---------------- HELPERS & DETECTION ---------------- */
+function isLiveUrl(u) {
+  if (!u) return false;
+  const l = u.toLowerCase().trim();
+  if (l.includes("/live/") || l.includes("youtube.com/live")) return true;
+  if (l.includes("twitch.tv/") && !l.includes("/videos/") && !l.includes("/clip/") && !l.includes("/v/")) return true;
+  if (l.includes("kick.com/") && !l.includes("/video/") && !l.includes("/clips/")) return true;
+  return false;
+}
+
+function detectSourceType(url, mode = "auto") {
+  if (mode === "live") return "live";
+  if (mode === "video") return "video";
+  return isLiveUrl(url) ? "live" : "video";
+}
+
+function getLiveStatusChip(status, running) {
+  if (status === 'completed') return '<span class="chip ok">✅ STREAM FINISHED (100%)</span>';
+  if (!running && status !== 'draining') return '<span class="chip">stopped</span>';
+  switch (status) {
+    case 'draining': return '<span class="chip warn">🔄 FINISHING BUFFER</span>';
+    case 'paused': return '<span class="chip warn">⏸ PAUSED</span>';
+    case 'waiting_network': return '<span class="chip bad">⚠️ NO INTERNET</span>';
+    case 'judging': {
+      const prov = (S.sys?.cascade?.active_provider || "").toLowerCase();
+      const lbl = prov.includes("nvidia") ? "NVIDIA NIM" : prov.includes("groq") ? "Groq 27B" : prov.includes("gemini") ? "Gemini Flash" : "Cloud AI";
+      return `<span class="chip hot">🧠 AI JUDGE (${lbl})</span>`;
+    }
+    case 'transcribing': return '<span class="chip warn">🎙️ TRANSCRIBING</span>';
+    case 'rendering': return '<span class="chip ac">🎬 RENDERING 9:16</span>';
+    case 'cutting': return '<span class="chip warn">✂️ EXTRACTING</span>';
+    case 'analyzing': return '<span class="chip blue">⚡ ANALYZING HYPE</span>';
+    case 'buffering': return '<span class="chip warn">⏳ BUFFERING</span>';
+    case 'catching_up': return '<span class="chip blue">⏩ CATCHING UP</span>';
+    default: return '<span class="chip ok">● LIVE LISTENING</span>';
+  }
+}
+
+function getBadgeName(type) {
+  switch (type) {
+    case 'completed': return '✅ COMPLETE';
+    case 'draining': return '🔄 DRAINING';
+    case 'paused': return '⏸️ PAUSED';
+    case 'network_warn': return '⚠️ NETWORK';
+    case 'spike': return '⚡ SPIKE';
+    case 'transcribing': return '🎙️ WHISPER';
+    case 'judge_reject': return '❌ REJECTED';
+    case 'judge_approve': return '✅ APPROVED';
+    case 'rendered': return '🎬 EXPORTED';
+    default: return 'ℹ️ INFO';
+  }
+}
+
+function fmtDuration(sec) {
+  if (!sec || isNaN(sec) || sec < 0) return "0s";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function capText(p, tab) {
+  if (!p) return "";
+  if (tab === "youtube") return [p.youtube_title, p.youtube_description].filter(Boolean).join("\n\n");
+  return { tiktok: p.tiktok_caption, reels: p.reels_caption, x: p.x_tweet }[tab] || "";
+}
 
 /* ---------------- NEW RUN ---------------- */
 async function renderNew() {
   S.campaigns = await api("/api/campaigns").catch(() => []);
   const sys = S.sys || { presets: ["classic_yellow"] };
   const d = S.draft;
+  d.srctype = d.srctype || "auto";
+  d.count = d.count || "Auto";
+
   main.innerHTML = `
-  <div class="head"><div><h1>New run</h1><p>Paste VOD or stream links from campaigns you've joined. One per line.</p></div></div>
+  <div class="head">
+    <div>
+      <h1>New run</h1>
+      <p>Paste a video, VOD, or live stream link to generate captioned viral clips automatically.</p>
+    </div>
+  </div>
   <div class="grid2">
     <div class="card col" style="gap:14px">
-      <div class="col"><span class="lbl">Links</span>
-        <textarea id="links" placeholder="https://www.twitch.tv/videos/123456789&#10;https://www.youtube.com/watch?v=...&#10;https://kick.com/video/...">${esc(d.links || "")}</textarea>
-        <div class="links-meta" id="linkmeta"></div></div>
-      <div class="formgrid">
-        <div class="col"><span class="lbl">Campaign</span><select id="camp"><option value="">No campaign</option>
-          ${S.campaigns.map(c => `<option value="${esc(c.id)}" ${d.camp === c.id ? "selected" : ""}>${esc(c.name || c.id)}${c.streamer ? " · " + esc(c.streamer) : ""}</option>`).join("")}</select></div>
-        <div class="col"><span class="lbl">Caption style</span><select id="preset"><option value="">Campaign default</option>
-          ${sys.presets.map(p => `<option ${d.preset === p ? "selected" : ""}>${esc(p)}</option>`).join("")}</select></div>
-        <div class="col"><span class="lbl">How many clips</span>
-          <div class="seg acc" id="count">${["Auto", "3", "5", "8", "12"].map(v => `<button data-v="${v}" class="${(d.count || "5") === v ? "on" : ""}">${v}</button>`).join("")}</div></div>
-        <div class="col"><span class="lbl">Sensitivity</span>
-          <div class="seg acc" id="sens">${[["2.5", "Picky"], ["2.0", "Normal"], ["1.5", "Loose"]].map(([v, l]) => `<button data-v="${v}" class="${(d.sens || "2.0") === v ? "on" : ""}">${l}</button>`).join("")}</div></div>
-        <div class="col" style="grid-column:1/-1"><span class="lbl">Stream type</span>
-          <div class="seg acc" id="ltype">${[["auto", "Auto-detect"], ["split", "Game + facecam"], ["gameplay", "Framed (one picture)"], ["irl", "Follow person"], ["face", "Face crop"]].map(([v, l]) => `<button data-v="${v}" class="${(d.ltype || "auto") === v ? "on" : ""}">${l}</button>`).join("")}</div>
-          <span class="muted small">Auto looks at each clip: a facecam gets the split (cam on top, game below), two streamers' cams get both cams on top; anything else is Framed — the whole picture in the middle over a blurred copy. Picking a type is a preference: parts of the stream that don't match (no cam, several people) still get a layout that fits.</span></div>
-        <div class="col"><span class="lbl">Video quality</span><select id="quality">${["1080p", "720p", "480p"].map(q => `<option ${d.quality === q ? "selected" : ""}>${q}</option>`).join("")}</select></div>
-        <div class="col"><span class="lbl">Options</span>
-          <label class="row small"><span class="switch"><input type="checkbox" id="review" ${d.review === false ? "" : "checked"}><span></span></span>Review moments before rendering</label>
-          <label class="row small"><span class="switch"><input type="checkbox" id="cpu" ${d.cpu ? "checked" : ""}><span></span></span>CPU only (if GPU is busy)</label></div>
+      <div class="col">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <span class="lbl" style="margin:0">Stream / Video Link</span>
+          <div class="seg acc" id="srctype">
+            <button data-v="auto" class="${d.srctype === 'auto' ? 'on' : ''}">⚡ Auto-detect</button>
+            <button data-v="video" class="${d.srctype === 'video' ? 'on' : ''}">🎬 Video / VOD</button>
+            <button data-v="live" class="${d.srctype === 'live' ? 'on' : ''}">🔴 Live Stream</button>
+          </div>
+        </div>
+        <textarea id="links" style="margin-top:8px" placeholder="Paste YouTube, Twitch, or Kick URL here...&#10;e.g. https://www.youtube.com/watch?v=... or https://youtube.com/live/...">${esc(d.links || "")}</textarea>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-top:4px">
+          <div class="links-meta" id="linkmeta"></div>
+          <div id="type-detection-badge"></div>
+        </div>
       </div>
-      <div class="row"><button class="btn pri big" id="go">Start clipping →</button><span class="muted small" id="gohint"></span></div>
+      <div class="formgrid">
+        <div class="col">
+          <span class="lbl">Campaign</span>
+          <select id="camp">
+            <option value="">No campaign</option>
+            ${S.campaigns.map(c => `<option value="${esc(c.id)}" ${d.camp === c.id ? "selected" : ""}>${esc(c.name || c.id)}${c.streamer ? " · " + esc(c.streamer) : ""}</option>`).join("")}
+          </select>
+        </div>
+        <div class="col">
+          <span class="lbl">Caption style</span>
+          <select id="preset">
+            <option value="">Campaign default</option>
+            ${sys.presets.map(p => `<option ${d.preset === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="col">
+          <span class="lbl">How many clips (Max target)</span>
+          <div class="row" style="gap:8px;align-items:center">
+            <div class="seg acc" id="count">
+              ${["Auto", "3", "5", "8"].map(v => `<button data-v="${v}" class="${d.count === v ? "on" : ""}">${v}</button>`).join("")}
+              <button data-v="custom" class="${(!["Auto", "3", "5", "8"].includes(d.count)) ? "on" : ""}">Custom</button>
+            </div>
+            <div class="count-input-wrap" id="custom-count-wrap" style="${d.count === 'Auto' ? 'opacity:0.45' : ''}">
+              <span class="muted small">Max:</span>
+              <input type="number" id="count-num" min="1" max="100" placeholder="5" value="${d.count === 'Auto' ? '5' : esc(d.count)}">
+            </div>
+          </div>
+          <span class="muted small" style="margin-top:2px">Auto lets AI select all viral peaks. Or set the max clips you expect (safe: won't force filler if fewer moments exist).</span>
+        </div>
+        <div class="col">
+          <span class="lbl">Sensitivity</span>
+          <div class="seg acc" id="sens">
+            ${[["2.5", "Picky (Speed / Loud)"], ["2.0", "Normal"], ["1.5", "Loose"]].map(([v, l]) => `<button data-v="${v}" class="${(d.sens || "2.0") === v ? "on" : ""}">${l}</button>`).join("")}
+          </div>
+        </div>
+        <div class="col" style="grid-column:1/-1">
+          <span class="lbl">Stream layout</span>
+          <div class="seg acc" id="ltype">
+            ${[["auto", "Auto-detect"], ["split", "Game + facecam"], ["gameplay", "Framed (one picture)"], ["irl", "Follow person"], ["face", "Face crop"]].map(([v, l]) => `<button data-v="${v}" class="${(d.ltype || "auto") === v ? "on" : ""}">${l}</button>`).join("")}
+          </div>
+          <span class="muted small">Auto checks every moment: facecam gets split crop, multi-cams get duo, full game gets framed with ambient background blur.</span>
+        </div>
+        <div class="col">
+          <span class="lbl">Video quality</span>
+          <select id="quality">
+            <option value="1080p" ${(d.quality || "1080p") === "1080p" ? "selected" : ""}>🎬 1080p (Source quality)</option>
+            <option value="720p" ${d.quality === "720p" ? "selected" : ""}>⚡ 720p (Data saver · 75% faster)</option>
+            <option value="480p" ${d.quality === "480p" ? "selected" : ""}>🪶 480p (Ultra saver)</option>
+          </select>
+        </div>
+        <div class="col">
+          <span class="lbl">Options</span>
+          <label class="row small"><span class="switch"><input type="checkbox" id="cpu" ${d.cpu ? "checked" : ""}><span></span></span>CPU only (if GPU is busy)</label>
+        </div>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button class="btn pri big" id="go">Start clipping →</button>
+        <span class="muted small" id="gohint"></span>
+      </div>
     </div>
     <div class="col" style="gap:14px">
-      <div class="card"><span class="lbl">Campaign rules</span><div id="rules" class="rules" style="margin-top:8px">Pick a campaign to see its rules here.</div></div>
+      <div class="card">
+        <span class="lbl">Campaign rules</span>
+        <div id="rules" class="rules" style="margin-top:8px">Pick a campaign to see its rules here.</div>
+      </div>
       <div class="card small muted">
-        <span class="lbl">How a run works</span>
+        <span class="lbl">How CLIP AUTO runs</span>
         <ol style="padding-left:18px;margin-top:8px;line-height:1.9">
-          <li>Downloads <b style="color:var(--tx)">audio only</b> (a 4h stream is a few hundred MB); chat replay downloads alongside</li>
-          <li>Transcribes the whole stream on your GPU</li>
-          <li>Builds a hype curve from chat speed, chat words, loudness, speech and replays</li>
-          <li>${S.sys && S.sys.llm.enabled ? "AI judge picks the best ones and writes hooks" : "Optional: turn on the AI judge in Settings"}</li>
-          <li>You review, then it downloads <b style="color:var(--tx)">only those minutes</b> and renders</li>
-        </ol></div>
+          <li>Detects whether you passed a VOD or live stream automatically.</li>
+          <li>For videos: downloads audio first, transcribes on RTX GPU, builds hype curve.</li>
+          <li>For live streams: auto-buffers in real-time, analyzes live hype spikes, and clips virals as they happen.</li>
+          <li>AI judge scores moments (Hook, Flow, Emotion, Standalone) and writes punchy titles.</li>
+          <li>All finished clips appear directly in <b style="color:var(--tx)">Clips</b> grouped by video/stream!</li>
+        </ol>
+      </div>
     </div>
   </div>`;
-  const links = $("#links"), meta = $("#linkmeta");
+
+  const links = $("#links"), meta = $("#linkmeta"), badge = $("#type-detection-badge");
   const upd = () => {
     const ls = links.value.split("\n").map(s => s.trim()).filter(Boolean);
-    meta.innerHTML = ls.map(l => `<span class="chip ${platformOf(l) === "Link" ? "warn" : "ac"}">${platformOf(l)}</span>`).join("") || '<span class="muted small">No links yet</span>';
-    $("#go").textContent = ls.length > 1 ? `Start ${ls.length} runs →` : "Start clipping →";
+    const firstUrl = ls[0] || "";
+    meta.innerHTML = ls.map(l => `<span class="chip ${platformOf(l) === "Link" ? "warn" : "ac"}">${platformOf(l)}</span>`).join("") || '<span class="muted small">No link pasted yet</span>';
+    const detectedType = detectSourceType(firstUrl, d.srctype);
+    if (!firstUrl) {
+      badge.innerHTML = '';
+      $("#go").textContent = "Start clipping →";
+    } else if (detectedType === "live") {
+      badge.innerHTML = '<span class="chip hot" style="font-weight:700">🔴 Detected: Live Stream</span>';
+      $("#go").textContent = "● Start Live Watching →";
+    } else {
+      badge.innerHTML = '<span class="chip ac" style="font-weight:700">🎬 Detected: Video / VOD</span>';
+      $("#go").textContent = ls.length > 1 ? `Start ${ls.length} runs →` : "Start clipping →";
+    }
     d.links = links.value;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
   };
-  links.oninput = upd; upd();
+  links.oninput = upd;
+
+  $$("#srctype button").forEach(b => b.onclick = () => {
+    $$("#srctype button").forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    d.srctype = b.dataset.v;
+    upd();
+  });
+  upd();
+
+  const countWrap = $("#custom-count-wrap");
+  const countNum = $("#count-num");
+  $$("#count button").forEach(b => b.onclick = () => {
+    $$("#count button").forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    const v = b.dataset.v;
+    if (v === "Auto") {
+      d.count = "Auto";
+      countWrap.style.opacity = "0.45";
+    } else if (v === "custom") {
+      d.count = countNum.value || "5";
+      countWrap.style.opacity = "1";
+      countNum.focus();
+    } else {
+      d.count = v;
+      countNum.value = v;
+      countWrap.style.opacity = "1";
+    }
+    try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
+  });
+
+  countNum.oninput = () => {
+    $$("#count button").forEach(x => x.classList.remove("on"));
+    const custBtn = $("#count button[data-v='custom']");
+    if (custBtn) custBtn.classList.add("on");
+    countWrap.style.opacity = "1";
+    const val = parseInt(countNum.value, 10);
+    d.count = isNaN(val) || val <= 0 ? "5" : String(val);
+    try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
+  };
+
   const showRules = () => {
     const c = S.campaigns.find(x => x.id === $("#camp").value); d.camp = $("#camp").value;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
@@ -152,360 +346,2913 @@ async function renderNew() {
     $("#rules").innerHTML = c ? `<b style="color:var(--tx)">${esc(c.name)}</b>${c.streamer ? " · " + esc(c.streamer) : ""}\n${acc ? "👤 Assigned Account: " + esc(acc.name) + "\n" : ""}Length: ${c.min_clip_length || 15}–${c.max_clip_length || 180}s\nPlatforms: ${esc((c.allowed_upload_platforms || []).join(", ") || "any")}\nHashtags: ${esc((c.required_hashtags || []).join(" ") || "none")}\n${c.required_disclosure ? "Disclosure: " + esc(c.required_disclosure) + "\n" : ""}${c.rules_note ? "\n" + esc(c.rules_note) : ""}` : "Pick a campaign to see its rules here.";
   };
   $("#camp").onchange = showRules; showRules();
-  $$("#count button, #sens button, #ltype button").forEach(b => b.onclick = () => {
+
+  $$("#sens button, #ltype button").forEach(b => b.onclick = () => {
     $$("button", b.parentNode).forEach(x => x.classList.remove("on"));
     b.classList.add("on");
-    d[{ count: "count", sens: "sens", ltype: "ltype" }[b.parentNode.id]] = b.dataset.v;
+    d[{ sens: "sens", ltype: "ltype" }[b.parentNode.id]] = b.dataset.v;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
   });
+
   $("#preset").onchange = e => { d.preset = e.target.value; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(err){} };
   $("#quality").onchange = e => { d.quality = e.target.value; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(err){} };
-  $("#review").onchange = e => { d.review = e.target.checked; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(err){} };
   $("#cpu").onchange = e => { d.cpu = e.target.checked; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(err){} };
+
   $("#go").onclick = async () => {
     const ls = links.value.split("\n").map(s => s.trim()).filter(Boolean);
     if (!ls.length) return toast("Paste at least one link", true);
-    const count = $("#count .on").dataset.v;
-    try {
-      await api("/api/jobs", { method: "POST", body: { links: ls, campaign_id: $("#camp").value || null, quality: $("#quality").value, top: count === "Auto" ? null : +count, sensitivity: +$("#sens .on").dataset.v, review: $("#review").checked, preset: $("#preset").value || null, cpu: $("#cpu").checked, layout: $("#ltype .on").dataset.v } });
-      d.links = ""; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
-      toast(`Queued ${ls.length} run${ls.length > 1 ? "s" : ""}`); location.hash = "#queue";
-    } catch (e) { toast(e.message, true); }
+    const firstUrl = ls[0];
+    const isLive = detectSourceType(firstUrl, d.srctype) === "live";
+
+    if (isLive) {
+      const sens = parseFloat(d.sens || "2.0");
+      const qual = d.quality === "1080p" ? "source" : d.quality === "480p" ? "ultra_saver" : "data_saver";
+      try {
+        await api("/api/live", { method: "POST", body: { url: firstUrl, campaign_id: $("#camp").value || null, sensitivity: sens, quality: qual } });
+        d.links = ""; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
+        toast(`Watching live stream: ${firstUrl}`);
+        S.queueFilter = "live";
+        location.hash = "#queue";
+      } catch (e) { toast(e.message, true); }
+    } else {
+      const topCount = (!d.count || d.count === "Auto") ? null : parseInt(d.count, 10);
+      try {
+        await api("/api/jobs", {
+          method: "POST",
+          body: {
+            links: ls,
+            campaign_id: $("#camp").value || null,
+            quality: $("#quality").value,
+            top: topCount,
+            sensitivity: +($("#sens .on")?.dataset?.v || d.sens || 2.0),
+            review: false,
+            preset: $("#preset").value || null,
+            cpu: $("#cpu").checked,
+            layout: ($("#ltype .on")?.dataset?.v || d.ltype || "auto")
+          }
+        });
+        d.links = ""; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
+        toast(`Queued ${ls.length} video run${ls.length > 1 ? "s" : ""}`);
+        S.queueFilter = "video";
+        location.hash = "#queue";
+      } catch (e) { toast(e.message, true); }
+    }
   };
 }
 
 /* ---------------- QUEUE ---------------- */
-function statusChip(j) {
-  const m = { RUNNING: "ac", QUEUED: "", PAUSED: "warn", AWAITING_SELECTION: "hot", COMPLETED: "ok", FAILED: "bad", CANCELLED: "bad", INTERRUPTED: "warn" };
-  const label = j.status === "AWAITING_SELECTION" ? "Needs review" : j.status.toLowerCase();
-  return `<span class="chip ${m[j.status] || ""}">${label}</span>`;
+function renderLiveSessionCard(s) {
+  const t = s.telemetry || {};
+  const bufSec = t.buffer_seconds || 0;
+  const anzSec = t.analyzed_seconds || 0;
+  const bufMb = t.buffer_mb || 0;
+  const pct = t.progress_pct != null ? t.progress_pct : (s.running ? 100 : 0);
+  const status = t.status || (s.running ? 'idle' : 'stopped');
+  const isPaused = t.is_paused || status === 'paused';
+  const isCompleted = status === 'completed';
+  const isDraining = status === 'draining';
+  const qualMode = t.quality || 'data_saver';
+  const activity = t.activity || (isCompleted ? 'All recorded stream buffer fully analyzed.' : s.running ? 'Listening to stream...' : 'Session stopped');
+  const events = t.recent_events || [];
+
+  return `
+  <div class="live-session-card ${s.running || isDraining ? 'active' : ''}" data-sid="${esc(s.id)}">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <div class="row" style="gap:8px;align-items:center">
+        <span class="live-status-wrap">${getLiveStatusChip(status, s.running)}</span>
+        <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)">📶 ${esc(qualMode.replace('_', ' '))}</span>
+        <b class="ttl" style="max-width:440px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(s.url)}">${esc(s.url)}</b>
+        <span class="muted small">since ${esc(s.started)}</span>
+      </div>
+      <div class="row live-act-btns" style="gap:8px;align-items:center">
+        ${isCompleted
+          ? `<span class="chip ok" style="padding:4px 8px;font-size:11px">100% Processed ✓</span>`
+          : isDraining
+          ? `<span class="chip warn" style="padding:4px 8px;font-size:11px">Finishing Buffer...</span>`
+          : isPaused
+          ? `<button class="btn sm ok" data-live-resume="${s.id}">Resume ▶</button>`
+          : `<button class="btn sm warn" data-live-pause="${s.id}">Pause ⏸</button>`
+        }
+        <button class="btn sm ghost" data-live-save="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording 💾</button>
+        <button class="btn sm danger" data-live-stop="${s.id}">${isCompleted ? 'Clear ✕' : 'Stop Monitor ⏹'}</button>
+      </div>
+    </div>
+    <div class="col" style="gap:6px">
+      <div class="live-prog-track" title="Buffer Analysis Progress: ${pct}%">
+        <div class="live-prog-bar ${['analyzing','judging','rendering','transcribing'].includes(status) ? 'busy' : ''}" style="width:${pct}%"></div>
+      </div>
+      <div class="row" style="justify-content:space-between;font-size:12px;color:var(--mu)">
+        <span><b>Telemetry:</b> ${fmtDuration(bufSec)} recorded · ${fmtDuration(anzSec)} analyzed · ${bufMb.toFixed(1)} MB buffer</span>
+        <span class="mono">${pct}% analyzed</span>
+      </div>
+    </div>
+    <div class="row" style="justify-content:space-between;align-items:center;background:var(--s2);padding:7px 12px;border-radius:var(--r2);font-size:12px">
+      <div class="row" style="gap:8px;align-items:center;flex:1;overflow:hidden">
+        <span style="color:var(--ac);font-weight:700">● LIVE ENGINE:</span>
+        <span class="live-activity-msg" style="color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activity)}</span>
+      </div>
+      ${events.length ? `<button class="btn sm ghost" data-ev-tog="${s.id}" style="padding:2px 8px;font-size:11px">Activity Log (${events.length}) ▾</button>` : ''}
+    </div>
+    ${events.length ? `
+      <div class="live-events-feed" id="events-${s.id}" style="display:none">
+        ${events.slice(-10).reverse().map(ev => `
+          <div class="live-event-row">
+            <span class="live-ev-time">${esc(ev.time || '')}</span>
+            <span class="live-ev-badge ${esc(ev.type || 'info')}">${getBadgeName(ev.type)}</span>
+            <div class="col" style="gap:2px;flex:1">
+              <span class="live-ev-msg">${esc(ev.message || '')}</span>
+              ${ev.reason ? `<span class="live-ev-reason">Reason: ${esc(ev.reason)}</span>` : ''}
+            </div>
+          </div>
+        `).join('')}
+      </div>
+    ` : ''}
+  </div>`;
 }
-function progressLine(j) {
-  const now = Date.now() / 1000;
-  const inStep = j.stage_started ? now - j.stage_started : 0;
-  const quiet = j.heartbeat ? now - j.heartbeat : 0;
-  const parts = [`<b style="color:var(--ac)">${esc(j.stage_details || j.status_message || "Working")}</b>`];
-  if (inStep > 0) parts.push(`${fmt(inStep)} in this step`);
-  if (j.eta_seconds) parts.push(`about ${fmt(j.eta_seconds)} left in this step`);
-  else if (inStep > 0) parts.push(`working out time left…`);
-  if (quiet > 90) parts.push(`<span style="color:var(--warn)">no update for ${fmt(quiet)}</span>`);
-  return `<span data-live="${j.id}">${parts.join(" · ")}</span>`;
-}
-function renderQueue() {
-  const jobs = S.jobs;
-  const html = `
-  <div class="head"><div><h1>Queue</h1><p>Runs go one at a time. You can close this tab; work continues.</p></div><span class="sp"></span>
-    <button class="btn ghost" id="clr">Clear finished</button><a class="btn pri" href="#new">＋ New run</a></div>
-  ${jobs.length ? jobs.map(j => {
-    const st = j.stages || {};
-    const camp = j.campaign ? `<span class="chip">${esc(j.campaign.name || j.campaign.id)}</span>` : "";
-    const act = [];
-    if (j.status === "AWAITING_SELECTION") act.push(`<a class="btn pri sm" href="#review/${j.id}">Review ${(j.detected_moments || []).length} moments</a>`);
-    if (["COMPLETED", "RUNNING"].includes(j.status) && (j.clips || []).length) act.push(`<a class="btn pri sm" href="#clips/${j.id}">${j.status === "RUNNING" ? "Open " + (j.clips || []).length + " clips so far" : "Open " + (j.clips || []).length + " clips"}</a>`);
-    if (["RUNNING", "QUEUED"].includes(j.status)) act.push(`<button class="btn sm" data-a="pause" data-id="${j.id}">Pause</button>`);
-    if (["PAUSED", "INTERRUPTED", "FAILED"].includes(j.status)) act.push(`<button class="btn sm" data-a="resume" data-id="${j.id}">Resume</button>`);
-    if (["RUNNING", "QUEUED", "PAUSED", "AWAITING_SELECTION"].includes(j.status)) act.push(`<button class="btn sm ghost danger" data-a="cancel" data-id="${j.id}">Cancel</button>`);
-    else act.push(`<button class="btn sm ghost danger" data-a="delete" data-id="${j.id}">Delete</button>`);
-    return `<div class="card job">
-      <div><div class="row">${statusChip(j)}<span class="chip">${platformOf(j.vod_input)}</span>${camp}<span class="muted small mono">#${j.id} · ${esc(j.created_at || "")}</span></div>
-        <div class="ttl" style="margin-top:8px" title="${esc(j.vod_input)}">${esc(j.vod_input)}</div></div>
-      <div class="row">${act.join("")}</div>
-      <div class="steps">${STAGES.map(([k, l], n) => {
+
+function renderJobCard(j) {
+  const st = j.stages || {};
+  const camp = j.campaign ? `<span class="chip">${esc(j.campaign.name || j.campaign.id)}</span>` : "";
+  const act = [];
+  if (["COMPLETED", "RUNNING"].includes(j.status) && (j.clips || []).length) {
+    act.push(`<a class="btn pri sm" href="#clips">Open ${(j.clips || []).length} clips</a>`);
+  }
+  if (["RUNNING", "QUEUED"].includes(j.status)) {
+    act.push(`<button class="btn sm" data-a="pause" data-id="${j.id}">Pause</button>`);
+  }
+  if (["PAUSED", "INTERRUPTED", "FAILED"].includes(j.status)) {
+    act.push(`<button class="btn sm" data-a="resume" data-id="${j.id}">Resume</button>`);
+  }
+  if (["RUNNING", "QUEUED", "PAUSED", "AWAITING_SELECTION"].includes(j.status)) {
+    act.push(`<button class="btn sm ghost danger" data-a="cancel" data-id="${j.id}">Cancel</button>`);
+  } else {
+    act.push(`<button class="btn sm ghost danger" data-a="delete" data-id="${j.id}">Delete</button>`);
+  }
+
+  const thumbHtml = j.thumbnail ? `<img src="${esc(j.thumbnail)}" class="source-thumb" style="width:100px;height:56px;border-radius:6px" alt="">` : '';
+  const titleText = j.title || j.vod_input;
+
+  return `
+  <div class="card job" data-jid="${j.id}">
+    <div style="display:flex;gap:12px;align-items:center">
+      ${thumbHtml}
+      <div style="min-width:0;flex:1">
+        <div class="row">
+          ${statusChip(j)}
+          <span class="chip">${platformOf(j.vod_input)}</span>
+          ${camp}
+          <span class="muted small mono">#${j.id} · ${esc(j.created_at || "")}</span>
+        </div>
+        <div class="ttl" style="margin-top:6px;font-size:14px;font-weight:700" title="${esc(titleText)}">${esc(titleText)}</div>
+        <div class="muted small mono" style="font-size:11px;margin-top:2px">${esc(j.vod_input)}</div>
+      </div>
+    </div>
+    <div class="row">${act.join("")}</div>
+    <div class="steps" style="grid-column:1/-1">
+      ${STAGES.map(([k, l]) => {
         const state = st[k] || "WAITING";
         const running = state === "RUNNING" && j.status === "RUNNING";
         const pct = state === "DONE" ? 100 : running ? (j.stage_pct || 0) : 0;
         const tail = running ? ` · ${Math.floor(pct)}%` : state === "SKIPPED" ? " · skipped" : state === "DONE" ? " ✓" : "";
         return `<div class="step ${state === "DONE" ? "done" : running ? "run" : state === "SKIPPED" ? "skip" : ""}"><div class="bar"><i style="width:${pct}%"></i></div>${l}${tail}</div>`;
-      }).join("")}</div>
-      <div class="detail">${j.status === "RUNNING" ? progressLine(j) : esc(j.error || j.stage_details || j.status_message || "")}</div>
-    </div>`;
-  }).join("") : `<div class="empty"><b>Nothing queued</b>Start a run and it will show up here.</div>`}`;
-  main.innerHTML = html;
+      }).join("")}
+    </div>
+    <div class="detail" style="grid-column:1/-1">${j.status === "RUNNING" ? progressLine(j) : esc(j.error || j.stage_details || j.status_message || "")}</div>
+  </div>`;
+}
+
+function renderQueueItemsHtml(showVideos, showLive) {
+  const jobs = S.jobs || [];
+  const liveSessions = (S.live && S.live.sessions) || [];
+  const items = [];
+
+  if (showLive && liveSessions.length) {
+    items.push(...liveSessions.map(renderLiveSessionCard));
+  }
+  if (showVideos && jobs.length) {
+    items.push(...jobs.map(renderJobCard));
+  }
+
+  if (!items.length) {
+    return `<div class="empty"><b>Nothing in queue</b>Paste a link in <a href="#new" style="color:var(--ac)">New run</a> to start clipping!</div>`;
+  }
+  return items.join("");
+}
+
+function renderQueue(full = true) {
+  S.queueFilter = S.queueFilter || "all";
+  const jobs = S.jobs || [];
+  const liveSessions = (S.live && S.live.sessions) || [];
+  const vidCount = jobs.length;
+  const liveCount = liveSessions.length;
+  const allCount = vidCount + liveCount;
+
+  const showVideos = S.queueFilter === "all" || S.queueFilter === "video";
+  const showLive = S.queueFilter === "all" || S.queueFilter === "live";
+
+  if (!full && $("#queue-items-box")) {
+    const box = $("#queue-items-box");
+    if (box) box.innerHTML = renderQueueItemsHtml(showVideos, showLive);
+    setupQueueDelegated();
+    return;
+  }
+
+  main.innerHTML = `
+  <div class="head">
+    <div>
+      <h1>Queue & Live Monitors</h1>
+      <p>Track video clipping progress and live stream capture sessions in real-time.</p>
+    </div>
+    <span class="sp"></span>
+    <div class="filter-bar">
+      <div class="seg" id="qfilt">
+        <button data-f="all" class="${S.queueFilter === 'all' ? 'on' : ''}">All (${allCount})</button>
+        <button data-f="video" class="${S.queueFilter === 'video' ? 'on' : ''}">🎬 Videos (${vidCount})</button>
+        <button data-f="live" class="${S.queueFilter === 'live' ? 'on' : ''}">🔴 Live (${liveCount})</button>
+      </div>
+      <button class="btn ghost" id="clr">Clear finished</button>
+      <a class="btn pri" href="#new">＋ New run</a>
+    </div>
+  </div>
+  <div id="queue-items-box" class="col" style="gap:14px">${renderQueueItemsHtml(showVideos, showLive)}</div>`;
+
+  $$("#qfilt button").forEach(b => b.onclick = () => {
+    S.queueFilter = b.dataset.f;
+    renderQueue(true);
+  });
   $("#clr").onclick = async () => { await api("/api/jobs-clear-finished", { method: "POST" }); refresh(); };
+  setupQueueDelegated();
+}
+
+function updateQueueLive() {
+  if (S.route !== "queue") return;
+  renderQueue(false);
+}
+
+function setupQueueDelegated() {
+  // Video job actions
   $$("[data-a]").forEach(b => b.onclick = async () => {
     const { a, id } = b.dataset;
     if (a === "delete" && !confirm("Delete this run and its clips?")) return;
-    try { a === "delete" ? await api(`/api/jobs/${id}`, { method: "DELETE" }) : await api(`/api/jobs/${id}/do/${a}`, { method: "POST" }); refresh(); } catch (e) { toast(e.message, true); }
+    try {
+      a === "delete" ? await api(`/api/jobs/${id}`, { method: "DELETE" }) : await api(`/api/jobs/${id}/do/${a}`, { method: "POST" });
+      refresh();
+    } catch (e) { toast(e.message, true); }
+  });
+
+  // Live session actions
+  $$("[data-live-pause]").forEach(b => b.onclick = async () => {
+    try { await api(`/api/live/${b.dataset.livePause}/pause`, { method: "POST" }); toast("Live stream paused"); refresh(); } catch(e){ toast(e.message, true); }
+  });
+  $$("[data-live-resume]").forEach(b => b.onclick = async () => {
+    try { await api(`/api/live/${b.dataset.liveResume}/resume`, { method: "POST" }); toast("Live stream resumed"); refresh(); } catch(e){ toast(e.message, true); }
+  });
+  $$("[data-live-stop]").forEach(b => b.onclick = async () => {
+    try { await api(`/api/live/${b.dataset.liveStop}`, { method: "DELETE" }); toast("Live monitor stopped"); refresh(); } catch(e){ toast(e.message, true); }
+  });
+  $$("[data-live-save]").forEach(b => b.onclick = async () => {
+    try { const res = await api(`/api/live/${b.dataset.liveSave}/save`, { method: "POST" }); toast(res.message || "Recording saved to downloads/"); } catch(e){ toast(e.message, true); }
+  });
+  $$("[data-ev-tog]").forEach(b => b.onclick = () => {
+    const feed = $(`#events-${b.dataset.evTog}`);
+    if (feed) feed.style.display = feed.style.display === "none" ? "flex" : "none";
   });
 }
 
-/* ---------------- REVIEW ---------------- */
+/* ---------------- REVIEW (MERGED INTO CLIPS) ---------------- */
 async function renderReview() {
-  if (!S.arg) {
-    const waiting = S.jobs.filter(j => j.status === "AWAITING_SELECTION");
-    if (waiting.length === 1) { location.hash = "#review/" + waiting[0].id; return; }
-    main.innerHTML = `<div class="head"><div><h1>Review</h1><p>Runs waiting for you to pick moments.</p></div></div>` +
-      (waiting.length ? waiting.map(j => `<a class="card row" href="#review/${j.id}" style="margin-bottom:10px"><span class="chip hot">${(j.detected_moments || []).length} moments</span><span class="ttl">${esc(j.vod_input)}</span></a>`).join("") : `<div class="empty"><b>Nothing to review</b>When a run finds moments, they land here.</div>`);
-    return;
-  }
-  const job = S.jobs.find(j => j.id === S.arg);
-  if (!job) { main.innerHTML = `<div class="empty"><b>Run not found</b></div>`; return; }
-  const moments = (job.detected_moments || []).map(m => ({ ...m }));
-  // Everything starts selected (untick what you don't want). Your ticks, time nudges and hook
-  // titles are remembered per run, so switching tabs or a refresh never throws them away.
-  const draftKey = "clipauto.review." + job.id;
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(draftKey) || "null"); } catch (e) { saved = null; }
-  const sel = new Set(job.selected_indices || moments.map((m, i) => i));
-  if (saved && Array.isArray(saved.sel) && saved.n === moments.length) {
-    sel.clear(); saved.sel.forEach(i => { if (i >= 0 && i < moments.length) sel.add(i); });
-    (saved.edits || []).forEach((ed, i) => { if (ed && moments[i]) Object.assign(moments[i], ed); });
-  }
-  const saveDraft = () => {
-    try {
-      localStorage.setItem(draftKey, JSON.stringify({
-        n: moments.length, sel: [...sel],
-        edits: moments.map(m => ({ start: m.start, end: m.end, hook_title: m.hook_title || "" })),
-      }));
-    } catch (e) { /* storage unavailable: still works, just not remembered */ }
-  };
-  const curve = await api(`/api/jobs/${job.id}/curve`).catch(() => ({ composite: [] }));
-  const audio = new Audio(); let playing = -1;
-  const score = m => (m.blended_score ?? m.score ?? 0);
-  const maxScore = Math.max(1, ...moments.map(score));
-
-  main.innerHTML = `
-  <div class="head"><div><h1>Pick the moments</h1><p class="ttl">${esc(job.vod_input)}</p></div><span class="sp"></span>
-    <span class="muted small"><span class="kbd">J</span>/<span class="kbd">K</span> move · <span class="kbd">X</span> select · <span class="kbd">P</span> play</span></div>
-  <div class="curve" id="curve"><canvas></canvas></div>
-  <div class="legend">${Object.entries(SIG).filter(([k]) => (curve.signals || {})[k]).map(([k, [l, c]]) => `<span><i style="background:${c}"></i>${l}</span>`).join("")}<span><i style="background:#fff"></i>Combined</span><span class="muted">Shaded = detected moments. Click one to jump.</span></div>
-  <div class="moments" id="moms"></div>
-  <div class="sticky"><b id="selcount"></b><span class="muted small">Selected moments get downloaded (just those minutes) and rendered.</span><span style="flex:1"></span>
-    <button class="btn ghost" id="selall">Select all</button><button class="btn ghost" id="selnone">None</button><button class="btn pri big" id="render">Render selected →</button></div>`;
-
-  const drawCurve = () => {
-    const cv = $("#curve canvas"), box = $("#curve"); const dpr = devicePixelRatio || 1;
-    cv.width = box.clientWidth * dpr; cv.height = box.clientHeight * dpr; const g = cv.getContext("2d"); g.scale(dpr, dpr);
-    const W = box.clientWidth, H = box.clientHeight, comp = curve.composite || [], step = curve.step || 5;
-    const dur = (comp.length * step) || Math.max(...moments.map(m => m.end), 60);
-    const all = [comp, ...Object.values(curve.signals || {})].flat(); const mx = Math.max(3, ...all);
-    const X = t => t / dur * W, Y = v => H - 8 - (Math.min(v, mx) / mx) * (H - 20);
-    moments.forEach((m, i) => { const x0 = X(m.start), w = Math.max(8, X(m.end) - x0); g.fillStyle = sel.has(i) ? "#d7ff3a30" : "#ffffff10"; g.fillRect(x0 - (w - (X(m.end) - x0)) / 2, 0, w, H);
-      if (S.focus === i) { g.strokeStyle = "#d7ff3a"; g.lineWidth = 1; g.strokeRect(x0 - (w - (X(m.end) - x0)) / 2 + .5, .5, w - 1, H - 1); }
-      g.fillStyle = sel.has(i) ? "#d7ff3a" : "#666"; g.font = "bold 10px Inter, sans-serif"; g.fillText(i + 1, X(m.start) + 3, 12); });
-    const line = (arr, color, w) => { if (!arr || !arr.length) return; g.beginPath(); arr.forEach((v, k) => { const x = X(k * step), y = Y(v); k ? g.lineTo(x, y) : g.moveTo(x, y); }); g.strokeStyle = color; g.lineWidth = w; g.stroke(); };
-    Object.entries(curve.signals || {}).forEach(([k, arr]) => { g.globalAlpha = .35; line(arr, (SIG[k] || ["", "#888"])[1], 1); }); g.globalAlpha = 1;
-    line(comp, "#ffffff", 1.6);
-    if (!comp.length) { g.fillStyle = "#666"; g.font = "12px Inter"; g.fillText("Hype curve not available for this run (older run or no signals).", 12, H / 2); }
-    box.onclick = e => { const t = (e.offsetX / W) * dur; const i = moments.findIndex(m => t >= m.start - 5 && t <= m.end + 5); if (i >= 0) { S.focus = i; drawMoms(); $$(".mom")[i].scrollIntoView({ block: "center", behavior: "smooth" }); } };
-  };
-
-  const drawMoms = () => {
-    $("#moms").innerHTML = moments.map((m, i) => {
-      const bd = m.breakdown || {}; const sc = score(m);
-      return `<div class="mom ${sel.has(i) ? "sel" : ""} ${S.focus === i ? "focus" : ""}" data-i="${i}">
-        <div class="num" data-tog="${i}">${i + 1}</div>
-        <div style="min-width:0">
-          <div class="row"><span class="tm">${fmt(m.start)} → ${fmt(m.end)}</span><span class="chip">${Math.round(m.end - m.start)}s</span>
-            ${m.weak ? `<span class="chip" title="Below your sensitivity setting; shown so you have options">maybe</span>` : ""}
-            ${m.llm_score != null ? `<span class="chip ac">AI ${m.llm_score}/10</span>` : ""}
-            <button class="btn sm" data-play="${i}">${playing === i ? "■ Stop" : "▶ Listen"}</button>
-            <span class="nudge"><span class="muted small">start</span><button class="btn sm ghost" data-n="${i},start,-5">−5</button><button class="btn sm ghost" data-n="${i},start,5">+5</button>
-            <span class="muted small" style="margin-left:6px">end</span><button class="btn sm ghost" data-n="${i},end,-5">−5</button><button class="btn sm ghost" data-n="${i},end,5">+5</button></span></div>
-          <div class="pv">${esc(m.preview || "")}</div>
-          ${m.llm_reason ? `<div class="why"><b>AI:</b> ${esc(m.llm_reason)}</div>` : ""}
-          <div class="col" style="margin-top:10px"><span class="lbl">Hook title (top of clip, first 2.5s)</span>
-            <input type="text" data-hook="${i}" value="${esc(m.hook_title || "")}" placeholder="Leave empty to auto-pick from the transcript" maxlength="60"></div>
-        </div>
-        <div class="sigs"><div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="lbl">Why it was picked</span><span class="score" style="color:${sc / maxScore > .66 ? "var(--ac)" : "var(--tx)"}">${sc.toFixed(1)}</span></div>
-          ${Object.entries(SIG).map(([k, [l, c]]) => bd[k] == null ? "" : `<div class="sig"><span>${l}</span><div class="t"><div style="width:${Math.min(100, bd[k] / 6 * 100)}%;background:${c}"></div></div><span class="v">${(+bd[k]).toFixed(1)}</span></div>`).join("")}
-        </div></div>`;
-    }).join("") || `<div class="empty"><b>No moments found</b>Try "Loose" sensitivity on a new run.</div>`;
-    $("#selcount").textContent = `${sel.size} of ${moments.length} selected`;
-    $("#render").disabled = !sel.size;
-    saveDraft();
-    $$("[data-tog]").forEach(b => b.onclick = () => toggle(+b.dataset.tog));
-    $$("[data-play]").forEach(b => b.onclick = () => play(+b.dataset.play));
-    $$("[data-hook]").forEach(inp => inp.oninput = () => { moments[+inp.dataset.hook].hook_title = inp.value; saveDraft(); });
-    $$("[data-n]").forEach(b => b.onclick = () => { const [i, k, d] = b.dataset.n.split(","); const m = moments[+i]; m[k] = Math.max(0, +m[k] + +d); if (m.end - m.start < 5) m[k] = k === "start" ? m.end - 5 : m.start + 5; drawMoms(); drawCurve(); });
-    $$(".mom").forEach(el => el.onmousedown = e => { if (!e.target.closest("button,input")) { S.focus = +el.dataset.i; $$(".mom").forEach(x => x.classList.toggle("focus", x === el)); } });
-  };
-  const toggle = i => { sel.has(i) ? sel.delete(i) : sel.add(i); drawMoms(); drawCurve(); };
-  const play = i => {
-    const m = moments[i];
-    if (playing === i) { audio.pause(); playing = -1; return drawMoms(); }
-    if (!m.audio_path) return toast("No audio for this run", true);
-    if (!audio.src.includes(encodeURIComponent(m.audio_path))) audio.src = media(m.audio_path);
-    audio.currentTime = m.start; audio.play().catch(e => toast("Can't play audio: " + e.message, true)); playing = i; drawMoms();
-  };
-  audio.ontimeupdate = () => { if (playing >= 0 && audio.currentTime >= moments[playing].end) { audio.pause(); playing = -1; drawMoms(); } };
-  $("#selall").onclick = () => { moments.forEach((m, i) => sel.add(i)); drawMoms(); drawCurve(); };
-  $("#selnone").onclick = () => { sel.clear(); drawMoms(); drawCurve(); };
-  $("#render").onclick = async () => {
-    audio.pause();
-    try { await api(`/api/jobs/${job.id}/confirm`, { method: "POST", body: { selected: [...sel].sort((a, b) => a - b), moments } }); try { localStorage.removeItem(draftKey); } catch (e) { /* ignore */ } toast(`Rendering ${sel.size} clips; each one shows up in Clips as soon as it is done`); location.hash = "#queue"; } catch (e) { toast(e.message, true); }
-  };
-  S.keys = e => {
-    if (e.target.matches("input,textarea,select")) return;
-    if (e.key === "j") { S.focus = Math.min(moments.length - 1, S.focus + 1); drawMoms(); drawCurve(); $$(".mom")[S.focus]?.scrollIntoView({ block: "center" }); }
-    if (e.key === "k") { S.focus = Math.max(0, S.focus - 1); drawMoms(); drawCurve(); $$(".mom")[S.focus]?.scrollIntoView({ block: "center" }); }
-    if (e.key === "x") toggle(S.focus);
-    if (e.key === "p") play(S.focus);
-  };
-  drawMoms(); drawCurve(); window.onresize = drawCurve;
+  location.hash = "#clips";
 }
 
 /* ---------------- CLIPS ---------------- */
-function clipJobs() { return S.jobs.filter(j => (j.clips || []).length); }
 function renderClips() {
-  const jobs = clipJobs();
-  if (!S.arg && jobs.length) { location.hash = "#clips/" + jobs[0].id; return; }
-  const job = jobs.find(j => j.id === S.arg);
-  if (!job) { main.innerHTML = `<div class="head"><div><h1>Clips</h1></div></div><div class="empty"><b>No clips yet</b>Finished runs show their clips here.</div>`; return; }
-  const kept = job.clips.filter(c => c.status === "KEPT").length;
-  main.innerHTML = `
-  <div class="head"><div><h1>Clips</h1><p class="ttl">${esc(job.vod_input)}</p></div><span class="sp"></span>
-    <select id="jobpick" style="width:auto;max-width:280px">${jobs.map(j => `<option value="${j.id}" ${j.id === job.id ? "selected" : ""}>#${j.id} · ${j.clips.length} clips · ${esc((j.campaign || {}).name || platformOf(j.vod_input))}</option>`).join("")}</select>
-    <div class="seg" id="filt">${["all", "pending", "kept", "rejected"].map(f => `<button data-f="${f}" class="${S.clipFilter === f ? "on" : ""}">${f}</button>`).join("")}</div>
-    <button class="btn pri" id="export" ${kept ? "" : "disabled"}>Export ${kept} kept</button></div>
-  ${job.status === "RUNNING" ? `<p class="small" style="margin:-8px 0 12px;color:var(--ac)">Still rendering: ${esc(job.stage_details || "")} New clips appear here as soon as they are done.</p>` : ""}
-  <p class="muted small" style="margin:-8px 0 16px"><span class="kbd">J</span>/<span class="kbd">K</span> move · <span class="kbd">Space</span> play · <span class="kbd">Y</span> keep · <span class="kbd">N</span> reject · <span class="kbd">1</span>–<span class="kbd">4</span> layout</p>
-  <div class="clips" id="cliplist"></div>`;
-  $("#jobpick").onchange = e => location.hash = "#clips/" + e.target.value;
-  $$("#filt button").forEach(b => b.onclick = () => { S.clipFilter = b.dataset.f; renderClips(); });
-  $("#export").onclick = async () => { try { const r = await api(`/api/jobs/${job.id}/export`, { method: "POST" }); toast(`Exported ${r.exported} clips + captions`); api("/api/open-folder", { method: "POST", body: { path: r.folder } }); } catch (e) { toast(e.message, true); } };
-  drawClips(job);
-}
-function visibleClips(job) {
-  return job.clips.map((c, i) => ({ c, i })).filter(({ c }) => { const s = (c.status || "PENDING").toLowerCase(); return S.clipFilter === "all" || s === S.clipFilter || (S.clipFilter === "rejected" && s === "rejected"); });
-}
-function drawClips(job) {
-  const list = visibleClips(job);
-  $("#cliplist").innerHTML = list.length ? list.map(({ c, i }, n) => {
-    const qc = c.qc || {}; const qcCls = { PASS: "ok", WARN: "warn", FAIL: "bad" }[qc.status] || "";
-    const p = c.platforms || {}; const lay0 = (c.layout || "gameplay").toLowerCase(); const lay = lay0 === "duo" ? "split" : lay0;
-    return `<div class="clip ${c.status === "KEPT" ? "kept" : ""} ${c.status === "REJECTED" ? "rej" : ""} ${S.focus === n ? "focus" : ""}" data-i="${i}" data-n="${n}">
-      <div class="phone"><video src="${media(c.path, c.rendered_at || "")}#t=0.001" poster="${poster(c.path, c.rendered_at || "")}" controls preload="metadata" playsinline></video>
-        <div class="ov">${qc.status ? `<span class="chip ${qcCls}" title="${esc((qc.flags || []).join("\n"))}">QC ${qc.status}</span>` : ""}${c.is_flagged ? `<span class="chip bad" title="${esc((c.flagged_words || []).join(", "))}">Risk words</span>` : ""}${qc.possible_music ? `<span class="chip warn">Music?</span>` : ""}</div>
-        ${c.busy ? `<div class="busy"><div class="spin"></div>Re-rendering…</div>` : ""}</div>
-      <div class="body">
-        <div class="row" style="justify-content:space-between"><span class="mono small muted">${fmt(c.start_seconds || 0)} · ${Math.round(c.duration || 0)}s${(c.facecam || {}).stream_type ? " · " + esc({ gaming_facecam: "game + cam", gaming_duo: "game + 2 cams", gaming: "game", irl: "IRL", just_chatting: "chatting" }[c.facecam.stream_type] || c.facecam.stream_type) : ""}</span><span class="chip">${(+(c.hype_score || 0)).toFixed(1)} hype</span></div>
-        ${c.sub_scores ? `
-          <div class="row" style="gap:4px;margin:3px 0 6px;flex-wrap:wrap">
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Opening hook power (0-10)">🪝 Hook ${c.sub_scores.hook ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Story flow & pacing (0-10)">🌊 Flow ${c.sub_scores.flow ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Streamer emotion / energy (0-10)">⚡ Emo ${c.sub_scores.emotion ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Standalone clarity (0-10)">🎯 Solo ${c.sub_scores.standalone ?? "-"}</span>
-          </div>
-        ` : ""}
-        ${(qc.flags || []).length ? `<div class="small" style="color:var(--warn)">${(qc.flags || []).map(esc).join("<br>")}</div>` : ""}
-        ${c.layout_note ? `<div class="small muted">Layout: ${esc(c.layout_note)}</div>` : ""}
-        ${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ""}
-        <div class="col"><span class="lbl">Hook title</span><input type="text" data-hook value="${esc(c.hook_title || "")}" maxlength="60" placeholder="No hook"></div>
-        <div class="row" style="justify-content:space-between"><div class="seg" data-lay>${[["split", "Split"], ["gameplay", "Framed"], ["irl", "Follow"], ["face", "Face"]].map(([v, l]) => `<button data-v="${v}" class="${lay === v ? "on" : ""}">${l}</button>`).join("")}</div>
-          <button class="btn sm" data-rr ${c.busy ? "disabled" : ""}>Re-render</button></div>
-        <div class="acts"><button class="btn keep ${c.status === "KEPT" ? "on" : ""}" data-st="KEPT">✓ Keep</button><button class="btn rej ${c.status === "REJECTED" ? "on" : ""}" data-st="REJECTED">✕ Reject</button></div>
+  S.clipSourceFilter = S.clipSourceFilter || "all";
+  S.clipStatusFilter = S.clipStatusFilter || "all";
+  S.clipSearch = S.clipSearch || "";
 
-        <!-- AI Training Rating Bar -->
-        <div class="rating-box" style="margin: 8px 0;">
-          <div class="row" style="justify-content:space-between;align-items:center">
-            <span class="small" style="font-weight:600;font-size:11px;color:var(--tx)">Train AI Judge:</span>
-            <div class="star-rating" data-fn="${esc(c.path ? c.path.split(/[\\/]/).pop() : (c.filename || 'clip_' + i))}">
-              ${[1, 2, 3, 4, 5].map(star => `
-                <span class="star-btn ${(c.user_rating || 0) >= star ? 'active' : ''}" data-star="${star}" title="Rate ${star}/5 stars">★</span>
-              `).join('')}
-              <span class="rating-val small mono" style="margin-left:4px;color:var(--ac);font-weight:bold">${c.user_rating ? c.user_rating + '/5' : 'Rate'}</span>
-            </div>
-          </div>
-          <div class="row" style="gap:4px;flex-wrap:wrap">
-            ${[
-              ["viral", "🔥 Viral Payoff"],
-              ["reaction", "🎙️ Good Reaction"],
-              ["cut_early", "✂️ Cut Early"],
-              ["hollow", "🕳️ Hollow"]
-            ].map(([tag, label]) => `
-              <button class="fchip ${(c.user_tag === tag) ? 'on' : ''}" data-tag="${tag}" data-fn="${esc(c.path ? c.path.split(/[\\/]/).pop() : (c.filename || 'clip_' + i))}">${label}</button>
+  // 1. Gather all video sources
+  const sources = [];
+  for (const j of S.jobs || []) {
+    const clips = j.clips || [];
+    if (!clips.length) continue;
+    const firstThumb = clips[0] ? poster(clips[0].path, clips[0].rendered_at) : "";
+    sources.push({
+      type: "video",
+      id: j.id,
+      title: j.title || j.vod_input,
+      thumbnail: j.thumbnail || firstThumb,
+      url: j.vod_input,
+      created_at: j.created_at || "",
+      campaign: j.campaign,
+      clips: clips.map((c, i) => ({ ...c, _job: j, _jobId: j.id, _jobIndex: i, _sourceType: "video" }))
+    });
+  }
+
+  // 2. Gather all live stream sources
+  const liveClips = (S.live && S.live.clips) ? S.live.clips : [];
+  if (liveClips.length) {
+    const liveMap = {};
+    for (const c of liveClips) {
+      const key = c.streamer_name || c.stream_url || "live_stream";
+      if (!liveMap[key]) {
+        const strName = c.streamer_name || "Live Stream";
+        liveMap[key] = {
+          type: "live",
+          id: key,
+          streamer: strName,
+          title: `🔴 Live Stream: ${strName.toUpperCase()}`,
+          thumbnail: c.path ? poster(c.path, c.created_at) : "",
+          url: c.stream_url || (c.streamer_platform === "twitch" ? `https://twitch.tv/${strName}` : "https://youtube.com"),
+          created_at: c.formatted_time || "",
+          clips: []
+        };
+      }
+      liveMap[key].clips.push({ ...c, _sourceType: "live" });
+    }
+    for (const g of Object.values(liveMap)) {
+      sources.push(g);
+    }
+  }
+
+  // Totals for filter badges
+  const totalVideoClips = sources.filter(s => s.type === "video").reduce((sum, s) => sum + s.clips.length, 0);
+  const totalLiveClips = sources.filter(s => s.type === "live").reduce((sum, s) => sum + s.clips.length, 0);
+  const totalAllClips = totalVideoClips + totalLiveClips;
+
+  // Filter sources & clips
+  const sFilt = S.clipSourceFilter;
+  const statusFilt = S.clipStatusFilter;
+  const q = S.clipSearch.toLowerCase().trim();
+
+  const matchingSources = sources.filter(s => {
+    if (sFilt === "video" && s.type !== "video") return false;
+    if (sFilt === "live" && s.type !== "live") return false;
+    return true;
+  }).map(s => {
+    const filteredClips = s.clips.filter(c => {
+      const st = (c.status || "PENDING").toLowerCase();
+      if (statusFilt !== "all" && st !== statusFilt) return false;
+      if (q) {
+        const text = `${c.hook_title || ''} ${c.transcript || ''} ${c.suggested_title || ''} ${s.title || ''}`.toLowerCase();
+        if (!text.includes(q)) return false;
+      }
+      return true;
+    });
+    return { ...s, filteredClips };
+  }).filter(s => s.filteredClips.length > 0);
+
+  main.innerHTML = `
+  <div class="head">
+    <div>
+      <h1>Clips</h1>
+      <p>All viral clips separated by video and live stream source.</p>
+    </div>
+    <span class="sp"></span>
+    <div class="filter-bar">
+      <div class="seg" id="c-srcfilt">
+        <button data-sf="all" class="${sFilt === 'all' ? 'on' : ''}">All (${totalAllClips})</button>
+        <button data-sf="video" class="${sFilt === 'video' ? 'on' : ''}">🎬 Videos (${totalVideoClips})</button>
+        <button data-sf="live" class="${sFilt === 'live' ? 'on' : ''}">🔴 Live (${totalLiveClips})</button>
+      </div>
+      <div class="seg" id="c-stfilt">
+        ${["all", "kept", "pending", "rejected"].map(f => `<button data-stf="${f}" class="${statusFilt === f ? 'on' : ''}">${f}</button>`).join("")}
+      </div>
+      <input type="text" id="c-search" placeholder="Search clips..." value="${esc(S.clipSearch)}" style="width:160px;padding:6px 10px;font-size:12px">
+    </div>
+  </div>
+  <p class="muted small" style="margin:-8px 0 16px"><span class="kbd">J</span>/<span class="kbd">K</span> move · <span class="kbd">Space</span> play · <span class="kbd">Y</span> keep · <span class="kbd">N</span> reject · <span class="kbd">1</span>–<span class="kbd">4</span> layout</p>
+  <div id="clips-sources-container">
+    ${matchingSources.length ? matchingSources.map(renderSourceSectionHtml).join("") : `
+      <div class="empty">
+        <b>${sources.length ? 'No clips match this filter' : 'No clips yet'}</b>
+        ${sources.length ? 'Try changing the source or status filter above.' : 'Start clipping a video or live stream in <a href="#new" style="color:var(--ac)">New run</a>.'}
+      </div>
+    `}
+  </div>`;
+
+  // Attach search & filters
+  $$("#c-srcfilt button").forEach(b => b.onclick = () => { S.clipSourceFilter = b.dataset.sf; renderClipsKeepScroll(); });
+  $$("#c-stfilt button").forEach(b => b.onclick = () => { S.clipStatusFilter = b.dataset.stf; renderClipsKeepScroll(); });
+  const sInp = $("#c-search");
+  if (sInp) {
+    sInp.oninput = () => { S.clipSearch = sInp.value; renderClipsKeepScroll(); };
+  }
+
+  setupClipsDelegated();
+}
+
+function renderSourceSectionHtml(source) {
+  const isLive = source.type === "live";
+  const keptCount = source.clips.filter(c => c.status === "KEPT").length;
+  const thumbHtml = source.thumbnail
+    ? `<img src="${esc(source.thumbnail)}" class="source-thumb" alt="">`
+    : `<div class="source-thumb-fallback">${isLive ? '🔴' : '▶'}</div>`;
+
+  return `
+  <section class="source-section" data-sid="${esc(source.id)}">
+    <div class="source-card ${isLive ? 'is-live' : 'is-vod'}">
+      ${thumbHtml}
+      <div class="source-info">
+        <a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="${esc(source.title)}">${esc(source.title)}</a>
+        <div class="source-meta">
+          <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? '🔴 Live Stream' : '🎬 Video'}</span>
+          <span class="chip">${platformOf(source.url)}</span>
+          ${source.created_at ? `<span class="muted small mono">${esc(source.created_at)}</span>` : ''}
+          <span class="chip ok">${keptCount} kept</span>
+          <span class="chip">${source.clips.length} clips</span>
+          ${source.campaign ? `<span class="chip">${esc(source.campaign.name || source.campaign.id)}</span>` : ''}
+        </div>
+      </div>
+      <div class="source-actions">
+        ${!isLive ? `<button class="btn sm pri" data-exp-job="${source.id}">Export ${keptCount} kept</button>` : ''}
+        ${!isLive ? `<button class="btn sm ghost danger" data-del-job="${source.id}" title="Delete this run and all its clips">Delete Run ✕</button>` : ''}
+      </div>
+    </div>
+    <div class="clips" style="margin-bottom:20px">
+      ${source.filteredClips.map((c, n) => renderSingleClipHtml(c, n, source)).join("")}
+    </div>
+  </section>`;
+}
+
+function renderSingleClipHtml(c, n, source) {
+  const qc = c.qc || {};
+  const qcCls = { PASS: "ok", WARN: "warn", FAIL: "bad" }[qc.status] || "";
+  const p = c.platforms || {};
+  const lay0 = (c.layout || "gameplay").toLowerCase();
+  const lay = lay0 === "duo" ? "split" : lay0;
+  const isKept = c.status === "KEPT";
+  const isRej = c.status === "REJECTED";
+  const timeKey = c.rendered_at || c.created_at || "";
+  const fn = c.filename || (c.path ? c.path.split(/[\\/]/).pop() : `clip_${n}`);
+
+  return `
+  <div class="clip ${isKept ? 'kept' : ''} ${isRej ? 'rej' : ''}" data-path="${esc(c.path || '')}" data-fn="${esc(fn)}" data-jid="${esc(c._jobId || '')}" data-idx="${c._jobIndex ?? ''}" data-live="${c._sourceType === 'live' ? '1' : '0'}">
+    <div class="phone">
+      <video src="${media(c.path, timeKey)}#t=0.001" poster="${poster(c.path, timeKey)}" controls preload="metadata" playsinline></video>
+      <div class="ov">
+        ${qc.status ? `<span class="chip ${qcCls}" title="${esc((qc.flags || []).join("\n"))}">QC ${qc.status}</span>` : ""}
+        ${c.is_flagged ? `<span class="chip bad" title="${esc((c.flagged_words || []).join(", "))}">Risk words</span>` : ""}
+        ${qc.possible_music ? `<span class="chip warn">Music?</span>` : ""}
+      </div>
+      ${c.busy ? `<div class="busy"><div class="spin"></div>Re-rendering…</div>` : ""}
+    </div>
+    <div class="body">
+      <div class="row" style="justify-content:space-between">
+        <span class="mono small muted">${fmt(c.start_seconds || 0)} · ${Math.round(c.duration || 0)}s</span>
+        <span class="chip">${(+(c.hype_score || 0)).toFixed(1)} hype</span>
+      </div>
+      ${c.sub_scores ? `
+        <div class="row" style="gap:4px;margin:3px 0 6px;flex-wrap:wrap">
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Opening hook power (0-10)">🪝 Hook ${c.sub_scores.hook ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Story flow & pacing (0-10)">🌊 Flow ${c.sub_scores.flow ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Streamer emotion / energy (0-10)">⚡ Emo ${c.sub_scores.emotion ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Standalone clarity (0-10)">🎯 Solo ${c.sub_scores.standalone ?? "-"}</span>
+        </div>
+      ` : ""}
+      ${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ""}
+      <div class="col">
+        <span class="lbl">Hook title</span>
+        <input type="text" data-hook value="${esc(c.hook_title || "")}" maxlength="60" placeholder="No hook">
+      </div>
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div class="seg" data-lay>
+          ${[["split", "Split"], ["gameplay", "Framed"], ["irl", "Follow"], ["face", "Face"]].map(([v, l]) => `<button data-v="${v}" class="${lay === v ? "on" : ""}">${l}</button>`).join("")}
+        </div>
+        ${c._sourceType === "video" ? `<button class="btn sm" data-rr ${c.busy ? "disabled" : ""}>Re-render</button>` : ""}
+      </div>
+      <div class="acts">
+        <button class="btn keep ${isKept ? "on" : ""}" data-st="KEPT">✓ Keep</button>
+        <button class="btn rej ${isRej ? "on" : ""}" data-st="REJECTED">✕ Reject</button>
+      </div>
+
+      <!-- AI Training Rating Bar -->
+      <div class="rating-box" style="margin: 8px 0;">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <span class="small" style="font-weight:600;font-size:11px;color:var(--tx)">Train AI Judge:</span>
+          <div class="star-rating" data-fn="${esc(fn)}">
+            ${[1, 2, 3, 4, 5].map(star => `
+              <span class="star-btn ${(c.user_rating || 0) >= star ? 'active' : ''}" data-star="${star}" title="Rate ${star}/5 stars">★</span>
             `).join('')}
+            <span class="rating-val small mono" style="margin-left:4px;color:var(--ac);font-weight:bold">${c.user_rating ? c.user_rating + '/5' : 'Rate'}</span>
           </div>
         </div>
+        <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:4px">
+          ${[
+            ["viral", "🔥 Viral Payoff"],
+            ["reaction", "🎙️ Good Reaction"],
+            ["cut_early", "✂️ Cut Early"],
+            ["hollow", "🕳️ Hollow"]
+          ].map(([tag, label]) => `
+            <button class="fchip ${(c.user_tag === tag) ? 'on' : ''}" data-tag="${tag}" data-fn="${esc(fn)}">${label}</button>
+          `).join('')}
+        </div>
+      </div>
 
-        ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In the Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>📅 Add to Publish plan</button>`}
-        <div class="col"><div class="tabs" data-tabs>${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button class="btn sm ${t ? "ghost" : ""}" data-tab="${k}">${l}</button>`).join("")}</div>
-          <div class="capbox" data-cap>${esc(capText(p, "youtube"))}</div>
-          <button class="btn sm" data-copy>Copy caption</button></div>
-      </div></div>`;
-  }).join("") : `<div class="empty"><b>No clips in this filter</b></div>`;
+      ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>📅 Add to Publish plan</button>`}
+      <div class="col">
+        <div class="tabs" data-tabs>
+          ${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button class="btn sm ${t ? "ghost" : ""}" data-tab="${k}">${l}</button>`).join("")}
+        </div>
+        <div class="capbox" data-cap>${esc(capText(p, "youtube"))}</div>
+        <button class="btn sm" data-copy>Copy caption</button>
+      </div>
 
+      <button class="btn pri sm" data-open-editor style="width:100%;margin:10px 0 6px;gap:6px;font-weight:700">✏️ Open Studio Editor</button>
+
+      <div class="row" style="margin-top:8px;justify-content:space-between;align-items:center">
+        <a class="btn sm" href="${media(c.path)}" download>Download 💾</a>
+        ${c._sourceType === "live" ? `
+          <button class="btn sm danger" data-del-live-clip="${esc(fn)}" title="Delete video file">Delete 🗑️</button>
+        ` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
+function setupClipsDelegated() {
   $$(".clip").forEach(el => {
-    const i = +el.dataset.i, c = job.clips[i]; let tab = "youtube";
-    $$("[data-lay] button", el).forEach(b => b.onclick = () => { $$("[data-lay] button", el).forEach(x => x.classList.toggle("on", x === b)); });
-    $("[data-rr]", el).onclick = () => rerender(job, i, el);
-    $$("[data-st]", el).forEach(b => b.onclick = () => setStatus(job, i, c.status === b.dataset.st ? "PENDING" : b.dataset.st));
-    const pubBtn = $("[data-pub]", el);
-    if (pubBtn) pubBtn.onclick = () => {
-      PUB.picks.add(c.path);
-      const camp = (S.campaigns || []).find(x => x.id === job.campaign_id);
-      if (camp && camp.assigned_account_id) PUB.acct = camp.assigned_account_id;
-      location.hash = "#schedule";
+    const isLive = el.dataset.live === "1";
+    const jid = el.dataset.jid;
+    const idx = parseInt(el.dataset.idx, 10);
+    const fn = el.dataset.fn;
+    let tab = "youtube";
+
+    const getClipObj = () => {
+      return isLive 
+        ? (S.live?.clips || []).find(c => c.filename === fn || (c.path && c.path.includes(fn)))
+        : ((S.jobs || []).find(j => j.id === jid)?.clips || [])[idx];
     };
-    $$("[data-tab]", el).forEach(b => b.onclick = () => { tab = b.dataset.tab; $$("[data-tab]", el).forEach(x => x.classList.toggle("ghost", x !== b)); $("[data-cap]", el).textContent = capText(c.platforms || {}, tab); });
-    $("[data-copy]", el).onclick = async () => { await navigator.clipboard.writeText($("[data-cap]", el).textContent); toast("Caption copied"); };
-    $$(".star-btn", el).forEach(btn => btn.onclick = async () => {
-      const parent = btn.closest(".star-rating");
-      const fn = parent.dataset.fn;
-      const star = parseInt(btn.dataset.star, 10);
-      $$(".star-btn", parent).forEach(s => {
-        const sVal = parseInt(s.dataset.star, 10);
-        s.classList.toggle("active", sVal <= star);
-      });
-      const valEl = $(".rating-val", parent);
-      if (valEl) valEl.textContent = star + "/5";
-      try {
-        await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: star } });
-        c.user_rating = star;
-        toast(`Rated ${star}/5 ⭐ · AI judge trained with feedback!`);
-      } catch (e) {
-        toast(e.message, true);
+
+    const edBtn = $("[data-open-editor]", el);
+    if (edBtn) {
+      edBtn.onclick = (e) => {
+        e.stopPropagation();
+        const c = getClipObj();
+        if (c) openStudioEditor({ ...c, _jobId: jid, _jobIndex: idx, _sourceType: isLive ? "live" : "video" });
+      };
+    }
+
+    const phoneEl = $(".phone", el);
+    if (phoneEl) {
+      phoneEl.ondblclick = (e) => {
+        e.stopPropagation();
+        const c = getClipObj();
+        if (c) openStudioEditor({ ...c, _jobId: jid, _jobIndex: idx, _sourceType: isLive ? "live" : "video" });
+      };
+    }
+
+    $$("[data-lay] button", el).forEach(b => b.onclick = () => {
+      $$("[data-lay] button", el).forEach(x => x.classList.toggle("on", x === b));
+    });
+
+    const rrBtn = $("[data-rr]", el);
+    if (rrBtn) {
+      rrBtn.onclick = async () => {
+        const layout = $("[data-lay] .on", el)?.dataset?.v || "split";
+        const hook = $("[data-hook]", el)?.value || "";
+        try {
+          await api(`/api/jobs/${jid}/clips/${idx}/rerender`, { method: "POST", body: { layout, hook_title: hook } });
+          toast("Re-rendering in background");
+          refresh();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+
+    $$("[data-st]", el).forEach(b => b.onclick = async () => {
+      const st = b.dataset.st;
+      if (!isLive && jid) {
+        try {
+          await api(`/api/jobs/${jid}/clips/${idx}/status`, { method: "POST", body: { status: st } });
+          refresh();
+        } catch (e) { toast(e.message, true); }
+      } else {
+        toast(`Marked ${st}`);
       }
     });
+
+    const pubBtn = $("[data-pub]", el);
+    if (pubBtn) {
+      pubBtn.onclick = () => {
+        PUB.picks.add(el.dataset.path);
+        location.hash = "#schedule";
+      };
+    }
+
+    $$("[data-tab]", el).forEach(b => b.onclick = () => {
+      tab = b.dataset.tab;
+      $$("[data-tab]", el).forEach(x => x.classList.toggle("ghost", x !== b));
+      const job = (S.jobs || []).find(j => j.id === jid);
+      const c = job ? (job.clips || [])[idx] : null;
+      if (c) $("[data-cap]", el).textContent = capText(c.platforms || {}, tab);
+    });
+
+    $("[data-copy]", el).onclick = async () => {
+      await navigator.clipboard.writeText($("[data-cap]", el).textContent);
+      toast("Caption copied");
+    };
+
+    $$(".star-btn", el).forEach(btn => btn.onclick = async () => {
+      const star = parseInt(btn.dataset.star, 10);
+      try {
+        await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: star } });
+        toast(`Rated ${star}/5 ⭐ · AI judge trained!`);
+        refresh();
+      } catch (e) { toast(e.message, true); }
+    });
+
     $$(".fchip", el).forEach(btn => btn.onclick = async () => {
-      const fn = btn.dataset.fn;
       const tag = btn.dataset.tag;
       const isAlreadyOn = btn.classList.contains("on");
-      $$(`.fchip[data-fn="${fn}"]`, el).forEach(ch => ch.classList.remove("on"));
-      if (!isAlreadyOn) btn.classList.add("on");
       const newTag = isAlreadyOn ? "" : tag;
       try {
         await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: 0, tag: newTag } });
-        c.user_tag = newTag;
-        if (newTag) toast(`Tagged "${btn.textContent.trim()}" · AI feedback recorded!`);
-      } catch (e) {
-        toast(e.message, true);
-      }
+        if (newTag) toast(`Tagged "${btn.textContent.trim()}"`);
+        refresh();
+      } catch (e) { toast(e.message, true); }
     });
-    el.onmousedown = e => { if (!e.target.closest("button,input,video")) { S.focus = +el.dataset.n; $$(".clip").forEach(x => x.classList.toggle("focus", x === el)); } };
+
+    const delLiveBtn = $("[data-del-live-clip]", el);
+    if (delLiveBtn) {
+      delLiveBtn.onclick = async () => {
+        if (!confirm("Delete this live clip?")) return;
+        try {
+          await api(`/api/live/clips/${encodeURIComponent(delLiveBtn.dataset.delLiveClip)}`, { method: "DELETE" });
+          toast("Live clip deleted");
+          refresh();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
   });
-  S.keys = e => {
-    if (e.target.matches("input,textarea,select")) return;
-    const els = $$(".clip"); if (!els.length) return; const el = els[S.focus] || els[0];
-    if (e.key === "j" || e.key === "k") { S.focus = Math.max(0, Math.min(els.length - 1, S.focus + (e.key === "j" ? 1 : -1))); els.forEach((x, n) => x.classList.toggle("focus", n === S.focus)); els[S.focus].scrollIntoView({ block: "center", behavior: "smooth" }); }
-    if (e.key === " ") { e.preventDefault(); const v = $("video", el); v.paused ? v.play() : v.pause(); }
-    if (e.key === "y") $('[data-st="KEPT"]', el).click();
-    if (e.key === "n") $('[data-st="REJECTED"]', el).click();
-    if ("1234".includes(e.key)) { $$("[data-lay] button", el)[+e.key - 1].click(); }
+
+  // Source-level actions (Export, Delete job)
+  $$("[data-exp-job]").forEach(b => b.onclick = async () => {
+    try {
+      const r = await api(`/api/jobs/${b.dataset.expJob}/export`, { method: "POST" });
+      toast(`Exported ${r.exported} clips + captions`);
+      api("/api/open-folder", { method: "POST", body: { path: r.folder } });
+    } catch (e) { toast(e.message, true); }
+  });
+
+  $$("[data-del-job]").forEach(b => b.onclick = async () => {
+    if (!confirm("Delete this run and all its clips?")) return;
+    try {
+      await api(`/api/jobs/${b.dataset.delJob}`, { method: "DELETE" });
+      toast("Run deleted");
+      refresh();
+    } catch (e) { toast(e.message, true); }
+  });
+}
+
+function renderClipsKeepScroll() {
+  const y = main.scrollTop;
+  renderClips();
+  main.scrollTop = y;
+}
+
+/* ==========================================================================
+   PHASE 2: ADVANCED STUDIO CLIP EDITOR (IN-DEPTH VISUAL EDITOR & REMAKE)
+   ========================================================================== */
+function detectEmojiForText(text) {
+  if (!text) return null;
+  const t = text.toLowerCase();
+  if (/\b(sorry|please|apologize|beg)\b/.test(t)) return "🥺";
+  if (/\b(fire|lit|banger|hot|burn|heat)\b/.test(t)) return "🔥";
+  if (/\b(laugh|haha|hahaha|lol|lmao|funny|joke|jokes|giggle)\b/.test(t)) return "😂";
+  if (/\b(dying|crack|cracked|cracking)\b/.test(t)) return "🤣";
+  if (/\b(omg|wow|whoa|woah|insane|crazy|wtf|shocked|shocking|holy)\b/.test(t)) return "😱";
+  if (/\b(money|dollar|dollars|cash|rich|paid|million|billions)\b/.test(t)) return "💰";
+  if (/\b(dead|die|died|kill|killed|death|rip|skull)\b/.test(t)) return "💀";
+  if (/\b(love|loved|heart|cute|adorable|bae)\b/.test(t)) return "❤️";
+  if (/\b(win|won|victory|champion|trophy|gg)\b/.test(t)) return "🏆";
+  if (/\b(cry|crying|cried|sad|tears|sob)\b/.test(t)) return "😭";
+  if (/\b(angry|mad|furious|rage|pissed|hate)\b/.test(t)) return "😡";
+  if (/\b(stop|wait|hold|halt)\b/.test(t)) return "✋";
+  if (/\b(lets go|rocket|launch|hype)\b/.test(t)) return "🚀";
+  if (/\b(gta|game|gaming|gamer|controller|play)\b/.test(t)) return "🎮";
+  if (/\b(police|cop|cops|jail|prison)\b/.test(t)) return "🚓";
+  if (/\b(car|cars|drive|driving|race|crash)\b/.test(t)) return "🚗";
+  return null;
+}
+
+function parseAssCaptions(content) {
+  if (!content) return [];
+  const lines = content.split(/\r?\n/);
+  const items = [];
+  const pTs = s => {
+    const parts = s.split(":");
+    if (parts.length < 3) return 0;
+    return parseFloat(parts[0]) * 3600 + parseFloat(parts[1]) * 60 + parseFloat(parts[2]);
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("Dialogue:")) {
+      const parts = line.split(",");
+      if (parts.length >= 10) {
+        const style = parts[3].trim();
+        if (style === "Cap") {
+          const startStr = parts[1].trim();
+          const endStr = parts[2].trim();
+          const rawText = parts.slice(9).join(",");
+          const lineStart = pTs(startStr);
+          const lineEnd = pTs(endStr);
+
+          let pos = null;
+          const posMatch = rawText.match(/\\pos\((\d+),\s*(\d+)\)/);
+          if (posMatch) {
+            pos = { x: parseInt(posMatch[1], 10), y: parseInt(posMatch[2], 10) };
+          }
+
+          // Parse karaoke tags: {\kf<cs>}WORD or {\k<cs>}WORD
+          const kfRegex = /\{\\k[fFoO]?(\d+)\}\s*([^\s\\{]+)/g;
+          let match;
+          const words = [];
+          let curTime = lineStart;
+
+          while ((match = kfRegex.exec(rawText)) !== null) {
+            const cs = parseInt(match[1], 10);
+            const wText = match[2].trim().toUpperCase();
+            const wDur = Math.max(0.04, cs / 100.0);
+            if (wText) {
+              words.push({
+                text: wText,
+                start: curTime,
+                end: curTime + wDur
+              });
+              curTime += wDur;
+            }
+          }
+
+          // Fallback if no \k tags found in rawText
+          if (words.length === 0) {
+            const clean = rawText.replace(/\{[^}]+\}/g, "").replace(/\\N/g, " ").trim();
+            if (clean) {
+              const splitWords = clean.split(/\s+/).filter(Boolean);
+              const wDur = splitWords.length > 0 ? (lineEnd - lineStart) / splitWords.length : 0.5;
+              splitWords.forEach((w, idx) => {
+                words.push({
+                  text: w.toUpperCase(),
+                  start: lineStart + idx * wDur,
+                  end: lineStart + (idx + 1) * wDur
+                });
+              });
+            }
+          }
+
+          if (words.length > 0) {
+            const fullText = words.map(w => w.text).join(" ");
+            items.push({
+              start: lineStart,
+              end: Math.max(lineEnd, curTime),
+              text: fullText,
+              words,
+              pos
+            });
+          }
+        }
+      }
+    }
+  }
+  return items;
+}
+
+function openStudioEditor(clip) {
+  window.openStudioEditor = openStudioEditor;
+  const prevModal = $("#studio-editor-modal");
+  if (prevModal) prevModal.remove();
+
+  const isLive = clip._sourceType === "live";
+  const jid = clip._jobId;
+  const idx = clip._jobIndex;
+  const fn = clip.filename || (clip.path ? clip.path.split(/[\\/]/).pop() : "clip");
+
+  const startSec = Number(clip.start_seconds || 0);
+  const durSec = Number(clip.duration || 30);
+  const endSec = Number(clip.end_seconds || (startSec + durSec));
+
+  // Extract spoken words into compact 2-4 word speech cards (never large paragraphs!)
+  const rawWords = (clip.transcript || clip.preview || "")
+    .replace(/^Quote:\s*"|"$|\.\.\.$/g, "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const fallbackCards = [];
+  const chunkSize = 3; // 3 words max per card (e.g. "HEY BRO COME", "ON GET UP")
+  for (let i = 0; i < rawWords.length; i += chunkSize) {
+    fallbackCards.push(rawWords.slice(i, i + chunkSize));
+  }
+  const perCardDur = Math.max(0.9, (endSec - startSec) / Math.max(1, fallbackCards.length));
+  let timedCaptions = fallbackCards.map((wordsArr, i) => {
+    const cStart = i * perCardDur;
+    const cEnd = (i + 1) * perCardDur;
+    const wDur = (cEnd - cStart) / Math.max(1, wordsArr.length);
+    return {
+      start: cStart,
+      end: cEnd,
+      text: wordsArr.join(" ").toUpperCase(),
+      words: wordsArr.map((w, wi) => ({
+        text: w.toUpperCase(),
+        start: cStart + wi * wDur,
+        end: cStart + (wi + 1) * wDur
+      }))
+    };
+  });
+
+  let initialCaptionHtml = "";
+  if (timedCaptions[0] && timedCaptions[0].words && timedCaptions[0].words.length > 0) {
+    initialCaptionHtml = timedCaptions[0].words.map((w, wi) => 
+      `<span class="cap-word ${wi === 0 ? 'speaking' : 'unspoken'}" data-wi="${wi}">${esc(w.text)}</span>`
+    ).join(" ");
+  } else {
+    initialCaptionHtml = `<span class="cap-word speaking">${esc(clip.hook_title || "VIRAL CLIP")}</span>`;
+  }
+
+  const frameW = clip.frame_w || (clip.facecam && clip.facecam.frame_size && clip.facecam.frame_size[0]) || 1280;
+  const frameH = clip.frame_h || (clip.facecam && clip.facecam.frame_size && clip.facecam.frame_size[1]) || 720;
+
+  const camBandH = 640;
+  const gameBandH = 1920 - 100 - camBandH; // 1180
+  const targetGameAspect = 1080 / gameBandH; // ~0.915254
+  const targetCamAspect = 1080 / camBandH; // ~1.6875
+
+  const defGameW = Math.round(frameH * targetGameAspect);
+  const defGameX = Math.max(0, Math.round((frameW - defGameW) / 2));
+  const defGame = clip.crop_game ? [...clip.crop_game] : (clip.custom_game ? [...clip.custom_game] : [defGameX, 0, defGameW, frameH]);
+
+  const defCam = clip.crop_cam ? [...clip.crop_cam] : (clip.custom_cam ? [...clip.custom_cam] : ((clip.facecam && clip.facecam.cams && clip.facecam.cams[0] && clip.facecam.cams[0].rect) ? [...clip.facecam.cams[0].rect] : (clip.facecam && clip.facecam.padded_box ? [...clip.facecam.padded_box] : [Math.round(frameW * 0.04), Math.round(frameH * 0.05), Math.round(Math.round(frameH * 0.32) * targetCamAspect), Math.round(frameH * 0.32)])));
+
+  const initialFacecam = clip.custom_cam !== undefined ? clip.custom_cam : defCam;
+  const initialGameplay = clip.custom_game !== undefined ? clip.custom_game : defGame;
+
+  const hookPos = clip.hook_pos || {};
+  const hookX = hookPos.x !== undefined ? Number(hookPos.x) : 540;
+  const hookY = hookPos.y !== undefined ? Number(hookPos.y) : 140;
+  const hookFontSize = hookPos.size !== undefined ? Number(hookPos.size) : 56;
+
+  const E = {
+    clip,
+    isLive,
+    jid,
+    idx,
+    fn,
+    start: startSec,
+    end: endSec,
+    duration: Math.max(1, endSec - startSec),
+    layout: (clip.layout || "split").toLowerCase(),
+    preset: clip.preset || "classic_yellow",
+    captionsEnabled: clip.captions_enabled !== false,
+    captionGlow: clip.caption_glow !== undefined ? clip.caption_glow : true,
+    showOverlayBox: true,
+    captionX: (clip.caption_pos && clip.caption_pos.x) || 540,
+    captionY: (clip.caption_pos && clip.caption_pos.y) || 1500,
+    fontSize: (clip.caption_pos && clip.caption_pos.size) || 66,
+    hookTitle: clip.hook_title || "",
+    hookX,
+    hookY,
+    hookFontSize,
+    showCropGrid: true,
+    title: (clip.platforms && clip.platforms.youtube_title) || clip.suggested_title || clip.hook_title || "Viral Clip",
+    description: (clip.platforms && clip.platforms.youtube_description) || clip.suggested_description || "",
+    hashtags: (clip.platforms && clip.platforms.hashtags) || clip.suggested_hashtags || "#shorts #gaming #viral",
+    roughMedia: clip.rough_path ? media(clip.rough_path) : media(clip.path),
+    verticalMedia: media(clip.path, clip.rendered_at || clip.created_at || ""),
+    posterMedia: poster(clip.path, clip.rendered_at || clip.created_at || ""),
+    frameW,
+    frameH,
+    camH: camBandH,
+    gameH: gameBandH,
+    defCam,
+    defGame,
+    facecamBox: initialFacecam,
+    gameplayBox: initialGameplay,
+    showFacecam: initialFacecam !== null,
+    showGameplay: initialGameplay !== null,
+    timedCaptions,
+    isInteractingWithCaption: false,
+    isRemaking: false
+  };
+
+  // If facecamBox was explicitly cleared, respect that
+  if (clip.custom_cam === null) {
+    E.facecamBox = null;
+    E.showFacecam = false;
+  }
+  if (clip.custom_game === null) {
+    E.gameplayBox = null;
+    E.showGameplay = false;
+  }
+  // If gameplayBox or facecamBox have mismatched aspect ratios, normalize them to exact vertical slot aspect ratio
+  if (E.gameplayBox && Array.isArray(E.gameplayBox)) {
+    const [gx, gy, gw, gh] = E.gameplayBox;
+    const curAspect = gw / Math.max(1, gh);
+    if (Math.abs(curAspect - targetGameAspect) > 0.04) {
+      const correctW = Math.round(gh * targetGameAspect);
+      E.gameplayBox = [Math.max(0, Math.min(E.frameW - correctW, gx)), gy, correctW, gh];
+    }
+  }
+  if (E.facecamBox && Array.isArray(E.facecamBox)) {
+    const [cx, cy, cw, ch] = E.facecamBox;
+    const curAspect = cw / Math.max(1, ch);
+    if (Math.abs(curAspect - targetCamAspect) > 0.04) {
+      const correctW = Math.round(ch * targetCamAspect);
+      E.facecamBox = [Math.max(0, Math.min(E.frameW - correctW, cx)), cy, correctW, ch];
+    }
+  }
+  window._studioEditor = E;
+
+  const modal = document.createElement("div");
+  modal.id = "studio-editor-modal";
+  modal.className = "studio-modal-backdrop";
+  modal.innerHTML = `
+  <div class="studio-modal">
+    <div class="studio-header">
+      <div class="studio-header-title">
+        <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? '🔴 Live Stream' : '🎬 Video'}</span>
+        <span>Studio Clip Editor · <b style="color:var(--tx)" id="ed-top-title">${esc(E.hookTitle || E.fn)}</b></span>
+        <span class="chip ok" id="ed-header-dur-badge">${Math.round(E.duration)}s</span>
+      </div>
+      <div class="row" style="gap:10px;align-items:center">
+        <button class="btn ghost sm" id="ed-close-btn">✕ Close</button>
+        <button class="btn-remake" id="ed-remake-btn">
+          <span>⚡ Save & Re-Make Clip</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="studio-body">
+      <!-- LEFT COLUMN: 9:16 VERTICAL PREVIEW & DRAGGABLE CAPTIONS -->
+      <div class="studio-preview-pane">
+        <div class="row" style="gap:6px;width:290px;justify-content:space-between;margin-bottom:2px">
+          <span class="small muted mono">9:16 Vertical Preview</span>
+          <div class="row" style="gap:4px">
+            <button class="btn sm ghost" id="btn-toggle-live-crop" style="padding:2px 6px;font-size:11px;color:var(--ac, #00e5ff)" title="Toggle real-time live crop preview">
+              ⚡ Live Crop: ON
+            </button>
+            <button class="btn sm ghost" id="btn-toggle-overlay" style="padding:2px 6px;font-size:11px" title="Toggle interactive captions and hook overlay">
+              🎛️ Overlay: ON
+            </button>
+          </div>
+        </div>
+
+        <div class="studio-phone-wrap" id="phone-preview-wrap">
+          <video id="studio-vert-video" src="${E.verticalMedia}" poster="${E.posterMedia}" playsinline loop muted class="studio-video"></video>
+          <canvas id="studio-live-bg" width="270" height="480" class="studio-live-bg"></canvas>
+          <canvas id="studio-live-canvas" width="540" height="960" class="studio-live-canvas"></canvas>
+          
+          <!-- Magnetic snapping guidelines -->
+          <div class="snap-guide-v" id="snap-guide-v"></div>
+          <div class="snap-guide-h" id="snap-guide-h"></div>
+
+          <!-- Draggable & Resizable Hook Banner Overlay with delete button and 4 corner handles -->
+          <div class="draggable-hook-box" id="draggable-hook" style="left:${((E.hookX || 540) / 1080) * 100}%;top:${((E.hookY || 140) / 1920) * 100}%;${E.hookTitle && E.showOverlayBox ? '' : 'display:none'}">
+            <button class="hook-del-btn" id="btn-del-hook" title="Delete Hook Banner">✕</button>
+            <div class="draggable-hook-text" id="hook-banner-text" style="font-size:${Math.round((E.hookFontSize || 56) * 0.28)}px">
+              ${esc(E.hookTitle)}
+            </div>
+            <div class="hook-corner-hdl hook-hdl-nw" data-hhdl="nw"></div>
+            <div class="hook-corner-hdl hook-hdl-ne" data-hhdl="ne"></div>
+            <div class="hook-corner-hdl hook-hdl-se" data-hhdl="se"></div>
+            <div class="hook-corner-hdl hook-hdl-sw" data-hhdl="sw"></div>
+          </div>
+
+          <!-- Draggable interactive caption box with delete button & 4 corner handles -->
+          <div class="draggable-caption-box" id="draggable-caption" style="left:50%;top:78%;${E.captionsEnabled ? '' : 'display:none'}">
+            <button class="caption-del-btn" id="btn-del-captions" title="Delete Captions">✕</button>
+            <div class="caption-emoji-bubble" id="caption-emoji-bubble" style="display:none"></div>
+            <div class="draggable-caption-text" id="caption-preview-text" style="font-size:${Math.round(E.fontSize * 0.28)}px">
+              ${initialCaptionHtml}
+            </div>
+            <div class="caption-corner-hdl cap-hdl-nw" data-chdl="nw"></div>
+            <div class="caption-corner-hdl cap-hdl-ne" data-chdl="ne"></div>
+            <div class="caption-corner-hdl cap-hdl-se" data-chdl="se"></div>
+            <div class="caption-corner-hdl cap-hdl-sw" data-chdl="sw"></div>
+          </div>
+
+          <div class="caption-pos-chip" id="caption-pos-chip">
+            Caption: X 540 | Y 1500
+          </div>
+        </div>
+
+        <!-- Video player controls -->
+        <div class="row" style="gap:8px;align-items:center;width:290px;justify-content:space-between">
+          <button class="btn sm ghost" id="ed-play-toggle">⏸ Pause</button>
+          <span class="mono small muted" id="ed-time-display">${fmt(E.start)} / ${fmt(E.end)}</span>
+          <button class="btn sm ghost" id="ed-mute-toggle">🔊 Unmute</button>
+        </div>
+      </div>
+
+      <!-- RIGHT COLUMN: STUDIO CONTROLS (CROP, TIMELINE, CAPTIONS, AI POST) -->
+      <div class="studio-controls-pane">
+        
+        <!-- REAL-TIME REMAKE PROGRESS BANNER -->
+        <div id="ed-remake-progress-card" class="ed-remake-progress-banner" style="display:none">
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+            <div class="row" style="gap:8px;align-items:center">
+              <div class="spin" style="width:15px;height:15px;border-width:2px;border-top-color:#00e5ff"></div>
+              <span id="ed-remake-status-txt" style="font-weight:700;color:var(--tx);font-size:13px">Rendering vertical clip on NVENC GPU...</span>
+            </div>
+            <div class="row" style="gap:10px;align-items:center">
+              <span id="ed-remake-elapsed-txt" class="mono small muted">Elapsed: 0s</span>
+              <span id="ed-remake-pct-badge" class="chip ac" style="font-weight:800;font-size:12px">0%</span>
+            </div>
+          </div>
+          <div class="ed-progress-track">
+            <div id="ed-remake-progress-bar" class="ed-progress-fill" style="width:0%"></div>
+          </div>
+        </div>
+
+        <!-- SECTION 1: 16:9 SOURCE & INTERACTIVE CROP BOXES (POLYGONS) -->
+        <div class="editor-section-card">
+          <div class="editor-section-title">
+            <span>1. Original 16:9 Source & Crop Zones</span>
+            <div class="row" style="gap:8px;align-items:center">
+              <button class="btn sm ghost" id="btn-toggle-crop-grid" style="padding:2px 8px;font-size:11px" title="Toggle alignment grid">📐 Grid: ON</button>
+              <button class="btn sm" id="btn-add-cam" style="background:rgba(0,229,255,0.18);border:1px solid #00e5ff;color:#00e5ff;font-weight:700;padding:3px 10px;font-size:11px">＋ Add Facecam Box</button>
+              <button class="btn sm" id="btn-add-game" style="background:rgba(0,255,102,0.18);border:1px solid #00ff66;color:#00ff66;font-weight:700;padding:3px 10px;font-size:11px">＋ Add Gameplay Box</button>
+            </div>
+          </div>
+          
+          <div class="row" style="justify-content:space-between;align-items:center;gap:6px">
+            <span class="small muted">Active Polygons:</span>
+            <div id="active-polygons-list" class="row" style="gap:6px;flex-wrap:wrap"></div>
+          </div>
+          
+          <div class="crop-canvas-wrap" id="crop-canvas-wrap">
+            <video id="crop-source-player" src="${E.roughMedia}" playsinline muted loop class="crop-source-video"></video>
+            
+            <!-- Alignment Grid Overlay (Rule-of-Thirds & Center Crosshairs) -->
+            <div class="crop-grid-overlay" id="crop-grid-overlay">
+              <div class="crop-grid-v1"></div>
+              <div class="crop-grid-v2"></div>
+              <div class="crop-grid-h1"></div>
+              <div class="crop-grid-h2"></div>
+              <div class="crop-grid-center-v"></div>
+              <div class="crop-grid-center-h"></div>
+              <div class="crop-grid-center-cross"></div>
+            </div>
+
+            <!-- Dynamic Magnetic Snapping Guides for Polygons -->
+            <div class="crop-snap-guide-v" id="crop-snap-guide-v"></div>
+            <div class="crop-snap-guide-h" id="crop-snap-guide-h"></div>
+
+            <!-- Cyan Facecam Box -->
+            <div class="crop-box facecam" id="crop-box-facecam">
+              <span class="crop-box-badge">Facecam</span>
+              <button class="crop-box-del" id="btn-del-cam-box" title="Delete Facecam Box">✕</button>
+              <div class="crop-hdl crop-hdl-nw" data-hdl="nw"></div>
+              <div class="crop-hdl crop-hdl-ne" data-hdl="ne"></div>
+              <div class="crop-hdl crop-hdl-se" data-hdl="se"></div>
+              <div class="crop-hdl crop-hdl-sw" data-hdl="sw"></div>
+            </div>
+
+            <!-- Neon Green Gameplay Box -->
+            <div class="crop-box gameplay" id="crop-box-gameplay">
+              <span class="crop-box-badge">Gameplay / Main</span>
+              <button class="crop-box-del" id="btn-del-game-box" title="Delete Gameplay Box">✕</button>
+              <div class="crop-hdl crop-hdl-nw" data-hdl="nw"></div>
+              <div class="crop-hdl crop-hdl-ne" data-hdl="ne"></div>
+              <div class="crop-hdl crop-hdl-se" data-hdl="se"></div>
+              <div class="crop-hdl crop-hdl-sw" data-hdl="sw"></div>
+            </div>
+          </div>
+
+          <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <div class="seg acc" id="ed-layout-seg">
+              ${[["split", "Split (Game + Cam)"], ["gameplay", "Framed (Full 16:9 + Blur)"], ["irl", "Follow Person"], ["face", "Facecam Only"]].map(([v, l]) => `<button data-v="${v}" class="${E.layout === v ? 'on' : ''}">${l}</button>`).join("")}
+            </div>
+            <button class="btn sm ghost" id="btn-reset-crop">↺ Auto Reset</button>
+          </div>
+        </div>
+
+        <!-- SECTION 2: 20-MINUTE TIMELINE TRIM & FILMSTRIP (INSTAGRAM STYLE) -->
+        <div class="editor-section-card">
+          <div class="editor-section-title">
+            <span>2. Timeline Trim & 20-Minute Stream Range</span>
+            <span class="chip ok" id="ed-trim-duration-badge">${E.duration.toFixed(1)}s Duration</span>
+          </div>
+
+          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:2px">
+            <span class="small muted mono" id="ed-span-info">Full 20-Min Span: 10m before & 10m after</span>
+            <div class="row" style="gap:4px">
+              <button class="btn sm ghost" id="btn-min-back-1m" title="Expand start 1 minute earlier">◀ -1 min</button>
+              <button class="btn sm ghost" id="btn-min-back-10s" title="Expand start 10 seconds earlier">◀ -10s</button>
+              <button class="btn sm ghost" id="btn-min-fwd-10s" title="Expand end 10 seconds later">+10s ▶</button>
+              <button class="btn sm ghost" id="btn-min-fwd-1m" title="Expand end 1 minute later">+1 min ▶</button>
+              <button class="btn sm ghost" id="btn-min-fwd-5m" title="Expand end 5 minutes later">+5 min ▶</button>
+            </div>
+          </div>
+
+          <div class="filmstrip-bar-wrap" id="filmstrip-bar-wrap">
+            <div class="filmstrip-thumbs" id="filmstrip-thumbs"></div>
+            <div class="trim-dim-overlay" id="trim-dim-left"></div>
+            <div class="trim-region-highlight" id="trim-highlight"></div>
+            <div class="trim-dim-overlay" id="trim-dim-right"></div>
+            <div class="trim-drag-handle" id="trim-handle-start" title="Drag to adjust clip start"></div>
+            <div class="trim-drag-handle" id="trim-handle-end" title="Drag to adjust clip end"></div>
+            <div class="trim-cur-playhead" id="trim-playhead" title="Current Playhead (Drag to scrub)">
+              <div class="playhead-needle-head"></div>
+              <div class="playhead-time-bubble" id="playhead-time-bubble">${fmt(E.start)}</div>
+            </div>
+          </div>
+
+          <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <div class="row" style="gap:8px;align-items:center">
+              <span class="lbl" style="margin:0">Start:</span>
+              <button class="btn sm ghost" id="btn-start-minus">-0.5s</button>
+              <input type="number" id="inp-start-sec" step="0.1" value="${E.start.toFixed(2)}" style="width:78px;padding:4px 8px;font-size:12px">
+              <button class="btn sm ghost" id="btn-start-plus">+0.5s</button>
+            </div>
+            <div class="row" style="gap:8px;align-items:center">
+              <span class="lbl" style="margin:0">End:</span>
+              <button class="btn sm ghost" id="btn-end-minus">-0.5s</button>
+              <input type="number" id="inp-end-sec" step="0.1" value="${E.end.toFixed(2)}" style="width:78px;padding:4px 8px;font-size:12px">
+              <button class="btn sm ghost" id="btn-end-plus">+0.5s</button>
+            </div>
+            <span class="small muted mono" id="ed-active-range-txt">${fmt(E.start)} → ${fmt(E.end)}</span>
+          </div>
+        </div>
+
+        <!-- SECTION 3: CAPTIONS, STYLE & PLACEMENT -->
+        <div class="editor-section-card">
+          <div class="editor-section-title">
+            <span>3. Captions, Style & Placement</span>
+            <div class="row" style="gap:10px;align-items:center">
+              <label class="row small" style="margin:0;cursor:pointer" title="Toggle glow bloom behind spoken text">
+                <span class="switch"><input type="checkbox" id="ed-glow-toggle" ${E.captionGlow !== false ? 'checked' : ''}><span></span></span>
+                <span>Text Glow</span>
+              </label>
+              <button class="btn sm danger" id="btn-sec-del-captions" style="padding:2px 8px;font-size:11px">✕ Delete Captions</button>
+              <label class="row small" style="margin:0;cursor:pointer">
+                <span class="switch"><input type="checkbox" id="ed-captions-toggle" ${E.captionsEnabled ? 'checked' : ''}><span></span></span>
+                <span>Generate captions</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap">
+            <div class="col" style="min-width:160px">
+              <span class="lbl">Caption Style Preset</span>
+              <select id="ed-preset-select" style="padding:6px 10px;font-size:12px">
+                <option value="classic_yellow" ${E.preset === 'classic_yellow' ? 'selected' : ''}>🟡 Classic Yellow (High Impact)</option>
+                <option value="clean_white" ${E.preset === 'clean_white' ? 'selected' : ''}>⚪ Clean White (Crisp Minimal)</option>
+                <option value="cyber_cyan" ${E.preset === 'cyber_cyan' ? 'selected' : ''}>🔵 Cyber Cyan (Tech & Gaming)</option>
+                <option value="neon_green" ${E.preset === 'neon_green' ? 'selected' : ''}>🟢 Neon Green (Viral Glow)</option>
+                <option value="bounce" ${E.preset === 'bounce' ? 'selected' : ''}>⚡ Bounce (Karaoke Pop)</option>
+              </select>
+            </div>
+
+            <div class="col" style="flex:1;min-width:160px">
+              <span class="lbl">Font Size: <span id="ed-fontsize-val" class="mono">${E.fontSize}px</span></span>
+              <input type="range" id="ed-fontsize-range" min="40" max="95" value="${E.fontSize}" style="width:100%">
+            </div>
+
+            <div class="col" style="gap:4px">
+              <span class="lbl">Quick Snap Position</span>
+              <div class="row" style="gap:4px">
+                <button class="btn sm ghost" id="btn-snap-top">Top (30%)</button>
+                <button class="btn sm ghost" id="btn-snap-center">Center (50%)</button>
+                <button class="btn sm ghost" id="btn-snap-bottom">Safe Bottom (78%)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECTION 4: BIG TEXT / HOOK TITLE OVERLAY -->
+        <div class="editor-section-card">
+          <div class="editor-section-title">
+            <span>4. On-Video Big Text (Hook Banner)</span>
+            <button class="btn sm danger" id="btn-sec-del-hook" style="padding:2px 8px;font-size:11px">✕ Delete Banner</button>
+          </div>
+          <div class="row" style="gap:10px;align-items:center">
+            <input type="text" id="ed-hook-input" placeholder="Enter bold hook banner title (e.g. WHAT IS HE DOING?!)..." value="${esc(E.hookTitle)}" style="flex:1;padding:8px 12px;font-size:13px">
+            <button class="btn ghost sm" id="btn-clear-hook">Clear</button>
+          </div>
+          <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;margin-top:4px">
+            <div class="col" style="flex:1;min-width:160px">
+              <span class="lbl">Hook Font Size: <span id="ed-hook-fontsize-val" class="mono">${E.hookFontSize || 56}px</span></span>
+              <input type="range" id="ed-hook-fontsize-range" min="32" max="96" value="${E.hookFontSize || 56}" style="width:100%">
+            </div>
+            <div class="col" style="gap:4px">
+              <span class="lbl">Quick Snap Position</span>
+              <div class="row" style="gap:4px">
+                <button class="btn sm ghost" id="btn-hook-snap-top">Top (7%)</button>
+                <button class="btn sm ghost" id="btn-hook-snap-center">Center (50%)</button>
+                <button class="btn sm ghost" id="btn-hook-snap-bottom">Bottom (88%)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SECTION 5: POST TEXT & AI REWRITER -->
+        <div class="editor-section-card">
+          <div class="editor-section-title">
+            <span>5. Post Metadata (YouTube Shorts / TikTok / Reels)</span>
+            <button class="btn sm pri" id="ed-ai-write-btn" style="gap:6px">✨ Write again with AI</button>
+          </div>
+
+          <div class="col" style="gap:4px">
+            <span class="lbl">Title</span>
+            <input type="text" id="ed-post-title" value="${esc(E.title)}" placeholder="Clip Title...">
+          </div>
+          <div class="col" style="gap:4px">
+            <span class="lbl">Description</span>
+            <textarea id="ed-post-desc" rows="2" placeholder="Compelling video description...">${esc(E.description)}</textarea>
+          </div>
+          <div class="col" style="gap:4px">
+            <span class="lbl">Hashtags</span>
+            <input type="text" id="ed-post-tags" value="${esc(E.hashtags)}" placeholder="#shorts #gaming #viral">
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>`;
+
+  document.body.appendChild(modal);
+
+  // Initialize interactive submodules
+  initEditorPlayback(E, modal);
+  initCaptionDragAndSnap(E, modal);
+  initCropZonesEditor(E, modal);
+  initTimelineTrimScrubber(E, modal);
+  initHookAndPostEditor(E, modal);
+  initRemakeExecution(E, modal);
+
+  // Close actions
+  const closeModal = () => {
+    const v1 = $("#studio-vert-video", modal);
+    const v2 = $("#crop-source-player", modal);
+    if (v1) v1.pause();
+    if (v2) v2.pause();
+    modal.remove();
+  };
+  $("#ed-close-btn", modal).onclick = closeModal;
+  modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") { closeModal(); document.removeEventListener("keydown", onKeyDown); }
+  };
+  document.addEventListener("keydown", onKeyDown);
+}
+
+/* --- Submodule 1: Playback Controls & Transcript Sync --- */
+function initEditorPlayback(E, modal) {
+  const vVert = $("#studio-vert-video", modal);
+  const vSrc = $("#crop-source-player", modal);
+  const playBtn = $("#ed-play-toggle", modal);
+  const muteBtn = $("#ed-mute-toggle", modal);
+  const timeDisp = $("#ed-time-display", modal);
+  const capText = $("#caption-preview-text", modal);
+  const emojiBubble = $("#caption-emoji-bubble", modal);
+
+  const updatePlayBtn = () => {
+    if (playBtn && vVert) {
+      playBtn.textContent = vVert.paused ? "▶ Play" : "⏸ Pause";
+    }
+  };
+
+  const togglePlayback = async () => {
+    if (!vVert) return;
+    try {
+      if (vVert.paused) {
+        if (vSrc) {
+          vSrc.muted = true;
+          if (Math.abs(vSrc.currentTime - vVert.currentTime) > 0.04) {
+            vSrc.currentTime = vVert.currentTime;
+          }
+        }
+        await vVert.play();
+        if (vSrc && vSrc.paused) {
+          try { await vSrc.play(); } catch(e){}
+        }
+      } else {
+        vVert.pause();
+        if (vSrc && !vSrc.paused) vSrc.pause();
+        if (vSrc) vSrc.currentTime = vVert.currentTime;
+      }
+    } catch(err) {
+      console.warn("Playback error:", err);
+      vVert.muted = true;
+      try { 
+        await vVert.play(); 
+        if (vSrc && vSrc.paused) await vSrc.play();
+      } catch(e2){}
+    }
+    updatePlayBtn();
+    if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+  };
+
+  if (playBtn) playBtn.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
+  if (vVert) {
+    vVert.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
+    vVert.addEventListener("play", updatePlayBtn);
+    vVert.addEventListener("pause", updatePlayBtn);
+    vVert.addEventListener("playing", updatePlayBtn);
+  }
+  if (vSrc) {
+    vSrc.muted = true;
+  }
+
+  if (muteBtn && vVert) {
+    muteBtn.onclick = (e) => {
+      e.stopPropagation();
+      vVert.muted = !vVert.muted;
+      muteBtn.textContent = vVert.muted ? "🔊 Unmute" : "🔇 Mute";
+    };
+  }
+
+  // Sync compact 2-4 word dialogue cards & karaoke word-by-word animation with playback in real-time
+  let activeCardIndex = -1;
+
+  const renderCaptionForTime = (t, forceRebuild = false) => {
+    if (!capText) return;
+    if (E.isInteractingWithCaption) return;
+
+    const cards = E.timedCaptions || [];
+    if (cards.length === 0) return;
+
+    let curCardIdx = cards.findIndex(c => t >= c.start && t <= c.end);
+    if (curCardIdx === -1) {
+      const prevIdx = cards.reduce((acc, c, idx) => (c.end <= t ? idx : acc), -1);
+      if (prevIdx !== -1 && (t - cards[prevIdx].end) < 0.45) {
+        curCardIdx = prevIdx;
+      }
+    }
+
+    if (curCardIdx !== -1) {
+      const active = cards[curCardIdx];
+      if (forceRebuild || activeCardIndex !== curCardIdx) {
+        activeCardIndex = curCardIdx;
+        capText.innerHTML = (active.words || []).map((w, wi) => 
+          `<span class="cap-word unspoken" data-wi="${wi}">${esc(w.text)}</span>`
+        ).join(" ");
+      }
+
+      const spans = capText.querySelectorAll(".cap-word");
+      for (let wi = 0; wi < (active.words || []).length; wi++) {
+        const w = active.words[wi];
+        const span = spans[wi];
+        if (!span) continue;
+
+        if (t < w.start) {
+          if (!span.classList.contains("unspoken")) {
+            span.className = "cap-word unspoken";
+          }
+        } else if (t >= w.start && t < w.end) {
+          if (!span.classList.contains("speaking")) {
+            span.className = "cap-word speaking";
+          }
+        } else {
+          if (!span.classList.contains("spoken")) {
+            span.className = "cap-word spoken";
+          }
+        }
+      }
+    }
+  };
+
+  E.renderCaptionForTime = renderCaptionForTime;
+
+  // 60 FPS render & playhead sync loop
+  let rafSyncId = null;
+  const syncLoop = () => {
+    if (vVert && !vVert.paused && !vVert.ended) {
+      if (vSrc) {
+        const drift = vSrc.currentTime - vVert.currentTime;
+        if (Math.abs(drift) > 0.35) {
+          vSrc.currentTime = vVert.currentTime;
+        } else if (drift > 0.05) {
+          vSrc.playbackRate = 0.95;
+        } else if (drift < -0.05) {
+          vSrc.playbackRate = 1.05;
+        } else if (vSrc.playbackRate !== 1.0) {
+          vSrc.playbackRate = 1.0;
+        }
+      }
+
+      if (E.isLiveCropActive && typeof E.renderLivePreview === "function") {
+        E.renderLivePreview();
+      }
+
+      if (typeof E.updatePlayhead === "function") {
+        E.updatePlayhead(E.start + (vVert.currentTime || 0));
+      }
+
+      const t = vVert.currentTime || 0;
+      renderCaptionForTime(t);
+
+      rafSyncId = requestAnimationFrame(syncLoop);
+    } else {
+      rafSyncId = null;
+    }
+  };
+
+  const startSyncLoop = () => {
+    if (!rafSyncId) rafSyncId = requestAnimationFrame(syncLoop);
+  };
+  const stopSyncLoop = () => {
+    if (rafSyncId) {
+      cancelAnimationFrame(rafSyncId);
+      rafSyncId = null;
+    }
+    if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+    if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
+  };
+
+  if (vVert) {
+    vVert.addEventListener("play", startSyncLoop);
+    vVert.addEventListener("playing", startSyncLoop);
+    vVert.addEventListener("pause", stopSyncLoop);
+    vVert.addEventListener("ended", stopSyncLoop);
+
+    vVert.ontimeupdate = () => {
+      const cur = E.start + (vVert.currentTime || 0);
+      if (timeDisp) timeDisp.textContent = `${fmt(cur)} / ${fmt(E.end)}`;
+
+      if (!rafSyncId) {
+        if (typeof E.updatePlayhead === "function") {
+          E.updatePlayhead(cur);
+        }
+        if (E.isLiveCropActive && typeof E.renderLivePreview === "function") {
+          E.renderLivePreview();
+        }
+        renderCaptionForTime(vVert.currentTime || 0);
+      }
+
+      // Emoji Sync
+      const t = vVert.currentTime || 0;
+      if (emojiBubble) {
+        let matchedEmoji = null;
+        if (E.emojiEvents && E.emojiEvents.length > 0) {
+          const ev = E.emojiEvents.find(e => t >= e.start && t <= e.end);
+          if (ev && ev.emoji) matchedEmoji = ev.emoji;
+        }
+        if (!matchedEmoji && capText && capText.textContent) {
+          matchedEmoji = detectEmojiForText(capText.textContent);
+        }
+        if (matchedEmoji) {
+          if (emojiBubble.textContent !== matchedEmoji || emojiBubble.style.display === "none") {
+            emojiBubble.textContent = matchedEmoji;
+            emojiBubble.style.display = "block";
+          }
+        } else {
+          emojiBubble.style.display = "none";
+        }
+      }
+    };
+
+    vVert.onseeking = () => {
+      activeCardIndex = -1;
+      renderCaptionForTime(vVert.currentTime || 0, true);
+      if (vSrc) vSrc.currentTime = vVert.currentTime;
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
+    };
+    vVert.onseeked = () => {
+      if (vSrc) vSrc.currentTime = vVert.currentTime;
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start + (vVert.currentTime || 0));
+    };
+    vVert.onpause = () => {
+      stopSyncLoop();
+      if (vSrc && !vSrc.paused) vSrc.pause();
+      if (vSrc) vSrc.currentTime = vVert.currentTime;
+      updatePlayBtn();
+    };
+    vVert.onended = () => {
+      stopSyncLoop();
+      activeCardIndex = -1;
+      renderCaptionForTime(0, true);
+      if (vSrc) {
+        vSrc.currentTime = 0;
+        if (!vVert.paused) vSrc.play().catch(()=>{});
+      }
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+      if (typeof E.updatePlayhead === "function") E.updatePlayhead(E.start);
+    };
+
+    // Auto-start muted playback synchronously
+    vVert.muted = true;
+    vVert.play().then(() => {
+      if (vSrc) {
+        vSrc.currentTime = vVert.currentTime;
+        vSrc.play().catch(()=>{});
+      }
+      startSyncLoop();
+      updatePlayBtn();
+    }).catch(() => {
+      updatePlayBtn();
+    });
+  }
+
+  if (vSrc) {
+    vSrc.muted = true;
+    vSrc.onclick = (e) => { e.stopPropagation(); togglePlayback(); };
+    vSrc.onseeking = () => {
+      if (vVert && vVert.paused && Math.abs(vVert.currentTime - vSrc.currentTime) > 0.04) {
+        vVert.currentTime = vSrc.currentTime;
+      }
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+    };
+    vSrc.onseeked = () => {
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+    };
+    vSrc.onloadeddata = () => {
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+    };
+  }
+}
+
+/* --- Submodule 2: Draggable Captions with Magnetic Snapping Grid & Deletion --- */
+function initCaptionDragAndSnap(E, modal) {
+  const phone = $("#phone-preview-wrap", modal);
+  const capBox = $("#draggable-caption", modal);
+  const capText = $("#caption-preview-text", modal);
+  const guideV = $("#snap-guide-v", modal);
+  const guideH = $("#snap-guide-h", modal);
+  const posChip = $("#caption-pos-chip", modal);
+  const togBtn = $("#btn-toggle-overlay", modal);
+  const capToggle = $("#ed-captions-toggle", modal);
+  const fontRange = $("#ed-fontsize-range", modal);
+  const fontVal = $("#ed-fontsize-val", modal);
+
+  const phoneW = 290, phoneH = 515;
+  const sx = phoneW / 1080, sy = phoneH / 1920;
+
+  // Asynchronously fetch exact ASS dialogue lines & emoji events from server if available
+  if (E.clip && E.clip.ass_path) {
+    fetch(media(E.clip.ass_path))
+      .then(res => res.text())
+      .then(assContent => {
+        const parsed = parseAssCaptions(assContent);
+        if (parsed && parsed.length > 0) {
+          E.timedCaptions = parsed;
+          if (parsed[0].pos) {
+            E.captionX = parsed[0].pos.x;
+            E.captionY = parsed[0].pos.y;
+            updateCapDisplay();
+          }
+          if (typeof E.renderCaptionForTime === "function") {
+            const vVert = $("#studio-vert-video", modal);
+            E.renderCaptionForTime(vVert ? (vVert.currentTime || 0) : 0, true);
+          }
+        }
+      })
+      .catch(() => {});
+
+    const emojiPath = E.clip.ass_path.replace(/\.ass$/, ".emoji.json");
+    fetch(media(emojiPath))
+      .then(res => res.json())
+      .then(events => {
+        if (Array.isArray(events) && events.length > 0) {
+          E.emojiEvents = events;
+          const emojiBubble = $("#caption-emoji-bubble", modal);
+          const firstEv = events.find(e => 0 >= e.start && 0 <= e.end) || events[0];
+          if (firstEv && firstEv.emoji && emojiBubble) {
+            emojiBubble.textContent = firstEv.emoji;
+            emojiBubble.style.display = "block";
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  const updateCapDisplay = (isSnapped = false) => {
+    const px = E.captionX * sx;
+    const py = E.captionY * sy;
+    capBox.style.left = `${px}px`;
+    capBox.style.top = `${py}px`;
+    posChip.textContent = `Caption: X ${Math.round(E.captionX)} | Y ${Math.round(E.captionY)} ${isSnapped ? '⚡ SNAPPED' : ''}`;
+  };
+
+  const applyPresetStyle = (pName) => {
+    E.preset = pName;
+    capText.style.paintOrder = "stroke fill";
+    if (pName === "clean_white") {
+      // Crisp minimal diamond white with soft frosty lunar bloom
+      capText.style.setProperty("--cap-highlight", "#FFFFFF");
+      capText.style.setProperty("--cap-base-color", "#94A3B8");
+      capText.style.setProperty("--cap-stroke-color", "#0A0D14");
+      capText.style.setProperty("--cap-stroke-width", "3.2px");
+      capText.style.setProperty("--cap-glow-1", "rgba(255, 255, 255, 0.85)");
+      capText.style.setProperty("--cap-glow-2", "rgba(255, 255, 255, 0.5)");
+    } else if (pName === "cyber_cyan") {
+      // High-tech electric cyan / neon aqua bloom
+      capText.style.setProperty("--cap-highlight", "#00F2FF");
+      capText.style.setProperty("--cap-base-color", "#FFFFFF");
+      capText.style.setProperty("--cap-stroke-color", "#040D18");
+      capText.style.setProperty("--cap-stroke-width", "3.5px");
+      capText.style.setProperty("--cap-glow-1", "rgba(0, 242, 255, 0.9)");
+      capText.style.setProperty("--cap-glow-2", "rgba(0, 170, 255, 0.65)");
+    } else if (pName === "neon_green") {
+      // Toxic lime / radioactive green bloom
+      capText.style.setProperty("--cap-highlight", "#00FF66");
+      capText.style.setProperty("--cap-base-color", "#FFFFFF");
+      capText.style.setProperty("--cap-stroke-color", "#021206");
+      capText.style.setProperty("--cap-stroke-width", "3.5px");
+      capText.style.setProperty("--cap-glow-1", "rgba(0, 255, 102, 0.9)");
+      capText.style.setProperty("--cap-glow-2", "rgba(20, 200, 70, 0.65)");
+    } else if (pName === "bounce") {
+      // Electric hot magenta / hyper pop violet
+      capText.style.setProperty("--cap-highlight", "#FF2A85");
+      capText.style.setProperty("--cap-base-color", "#FFFFFF");
+      capText.style.setProperty("--cap-stroke-color", "#150009");
+      capText.style.setProperty("--cap-stroke-width", "3.5px");
+      capText.style.setProperty("--cap-glow-1", "rgba(255, 42, 133, 0.9)");
+      capText.style.setProperty("--cap-glow-2", "rgba(255, 0, 110, 0.65)");
+    } else {
+      // Classic Yellow: High-impact sunburst gold / warm amber glow
+      capText.style.setProperty("--cap-highlight", "#FFE600");
+      capText.style.setProperty("--cap-base-color", "#FFFFFF");
+      capText.style.setProperty("--cap-stroke-color", "#000000");
+      capText.style.setProperty("--cap-stroke-width", "3.5px");
+      capText.style.setProperty("--cap-glow-1", "rgba(255, 230, 0, 0.85)");
+      capText.style.setProperty("--cap-glow-2", "rgba(255, 180, 0, 0.6)");
+    }
+
+    if (capBox) {
+      capBox.classList.toggle("no-glow", !E.captionGlow);
+    }
+  };
+  applyPresetStyle(E.preset);
+  updateCapDisplay();
+
+  // Caption glow toggle
+  const glowToggle = $("#ed-glow-toggle", modal);
+  if (glowToggle) {
+    glowToggle.checked = E.captionGlow !== false;
+    glowToggle.onchange = () => {
+      E.captionGlow = glowToggle.checked;
+      if (capBox) capBox.classList.toggle("no-glow", !E.captionGlow);
+      toast(E.captionGlow ? `Text glow enabled (${E.preset})` : "Text glow disabled (clean solid outline)");
+    };
+  }
+
+  // Overlay visibility toggle
+  togBtn.onclick = () => {
+    E.showOverlayBox = !E.showOverlayBox;
+    togBtn.textContent = E.showOverlayBox ? "🎛️ Overlay: ON" : "▶ Clean Video";
+    togBtn.classList.toggle("ghost", !E.showOverlayBox);
+    capBox.style.display = (E.showOverlayBox && E.captionsEnabled) ? "block" : "none";
+    const hookBox = $("#draggable-hook", modal);
+    if (hookBox) hookBox.style.display = (E.showOverlayBox && E.hookTitle) ? "block" : "none";
+    posChip.style.display = E.showOverlayBox ? "block" : "none";
+  };
+
+  // Caption deletion actions
+  const deleteCaptions = () => {
+    E.captionsEnabled = false;
+    capBox.style.display = "none";
+    if (capToggle) capToggle.checked = false;
+    toast("Captions deleted. Re-make will render clean vertical video without burned subtitles.");
+  };
+  const btnDelCap = $("#btn-del-captions", modal);
+  if (btnDelCap) {
+    btnDelCap.onpointerdown = (e) => { e.stopPropagation(); };
+    btnDelCap.onclick = (e) => { e.stopPropagation(); deleteCaptions(); };
+  }
+  $("#btn-sec-del-captions", modal).onclick = deleteCaptions;
+
+  capToggle.onchange = (e) => {
+    E.captionsEnabled = e.target.checked;
+    capBox.style.display = (E.captionsEnabled && E.showOverlayBox) ? "block" : "none";
+    if (!E.captionsEnabled) toast("Captions turned off for re-make");
+  };
+
+  // Dragging logic with magnetic snapping & stable text
+  let dragging = false, resizing = false, hdlType = "";
+  let startPtrX = 0, startPtrY = 0, startCapX = E.captionX, startCapY = E.captionY, startFontSize = E.fontSize;
+
+  capBox.onpointerdown = (e) => {
+    if (e.target.closest("#btn-del-captions")) return;
+    const chdl = e.target.dataset.chdl;
+    e.preventDefault();
+    e.stopPropagation();
+    E.isInteractingWithCaption = true;
+    startPtrX = e.clientX;
+    startPtrY = e.clientY;
+    startCapX = E.captionX;
+    startCapY = E.captionY;
+    startFontSize = E.fontSize;
+    if (chdl) {
+      resizing = true;
+      hdlType = chdl;
+    } else {
+      dragging = true;
+      capBox.classList.add("dragging");
+    }
+    if (!E.isLiveCropActive) {
+      E.isLiveCropActive = true;
+      const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
+      if (btnToggleLiveCrop) {
+        btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
+        btnToggleLiveCrop.style.color = "var(--ac, #00e5ff)";
+      }
+      const liveCanvas = $("#studio-live-canvas", modal);
+      if (liveCanvas) liveCanvas.style.display = "block";
+      const liveBg = $("#studio-live-bg", modal);
+      if (liveBg) liveBg.style.display = "block";
+      if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+    }
+    capBox.setPointerCapture(e.pointerId);
+  };
+
+  capBox.onpointermove = (e) => {
+    if (resizing) {
+      const dx = (e.clientX - startPtrX) / sx;
+      const dy = (e.clientY - startPtrY) / sy;
+      let factor = 0;
+      if (hdlType === "se") {
+        factor = (dx + dy) * 0.15;
+      } else if (hdlType === "sw") {
+        factor = (-dx + dy) * 0.15;
+      } else if (hdlType === "ne") {
+        factor = (dx - dy) * 0.15;
+      } else if (hdlType === "nw") {
+        factor = (-dx - dy) * 0.15;
+      }
+      const newSize = Math.max(36, Math.min(100, Math.round(startFontSize + factor)));
+      E.fontSize = newSize;
+      fontRange.value = newSize;
+      fontVal.textContent = `${newSize}px`;
+      capText.style.fontSize = `${Math.round(newSize * 0.28)}px`;
+      return;
+    }
+    if (!dragging) return;
+    const dx = (e.clientX - startPtrX) / sx;
+    const dy = (e.clientY - startPtrY) / sy;
+    let targetX = Math.max(140, Math.min(940, startCapX + dx));
+    let targetY = Math.max(160, Math.min(1780, startCapY + dy));
+
+    let snappedV = false, snappedH = false;
+
+    // Magnetic snap to vertical center (X = 540)
+    if (Math.abs(targetX - 540) < 32) {
+      targetX = 540;
+      snappedV = true;
+      guideV.style.left = `${540 * sx}px`;
+      guideV.style.display = "block";
+    } else {
+      guideV.style.display = "none";
+    }
+
+    // Magnetic snap to horizontal reference planes
+    const snapYTargets = [420, 960, 1500]; // Upper safe, Center, Safe bottom
+    for (const syTarget of snapYTargets) {
+      if (Math.abs(targetY - syTarget) < 28) {
+        targetY = syTarget;
+        snappedH = true;
+        guideH.style.top = `${syTarget * sy}px`;
+        guideH.style.display = "block";
+        break;
+      }
+    }
+    if (!snappedH) guideH.style.display = "none";
+
+    E.captionX = targetX;
+    E.captionY = targetY;
+    updateCapDisplay(snappedV || snappedH);
+  };
+
+  const endDrag = (e) => {
+    dragging = false;
+    resizing = false;
+    E.isInteractingWithCaption = false;
+    capBox.classList.remove("dragging");
+    guideV.style.display = "none";
+    guideH.style.display = "none";
+    try { capBox.releasePointerCapture(e.pointerId); } catch(err){}
+    updateCapDisplay(false);
+    if (typeof E.renderCaptionForTime === "function") {
+      const vVert = $("#studio-vert-video", modal);
+      E.renderCaptionForTime(vVert ? (vVert.currentTime || 0) : 0, true);
+    }
+  };
+  capBox.onpointerup = endDrag;
+  capBox.onpointercancel = endDrag;
+
+  // Font size slider
+  fontRange.oninput = () => {
+    E.fontSize = parseInt(fontRange.value, 10);
+    fontVal.textContent = `${E.fontSize}px`;
+    capText.style.fontSize = `${Math.round(E.fontSize * 0.28)}px`;
+  };
+
+  // Presets select
+  $("#ed-preset-select", modal).onchange = (e) => {
+    applyPresetStyle(e.target.value);
+  };
+
+  // Quick snap buttons
+  $("#btn-snap-top", modal).onclick = () => {
+    E.captionX = 540;
+    E.captionY = (E.layout === "split") ? (E.camH ? E.camH + 130 : 770) : 480;
+    updateCapDisplay();
+  };
+  $("#btn-snap-center", modal).onclick = () => {
+    E.captionX = 540;
+    E.captionY = (E.layout === "split") ? 1180 : 960;
+    updateCapDisplay();
+  };
+  $("#btn-snap-bottom", modal).onclick = () => {
+    E.captionX = 540;
+    E.captionY = 1500;
+    updateCapDisplay();
   };
 }
-function capText(p, tab) {
-  if (tab === "youtube") return [p.youtube_title, p.youtube_description].filter(Boolean).join("\n\n");
-  return { tiktok: p.tiktok_caption, reels: p.reels_caption, x: p.x_tweet }[tab] || "";
+
+/* --- Submodule 3: 16:9 Source & Interactive Crop Bounding Boxes (Polygons) --- */
+function initCropZonesEditor(E, modal) {
+  const canvasWrap = $("#crop-canvas-wrap", modal);
+  const vSrc = $("#crop-source-player", modal);
+  const camBox = $("#crop-box-facecam", modal);
+  const gameBox = $("#crop-box-gameplay", modal);
+  const polyList = $("#active-polygons-list", modal);
+  const gridOverlay = $("#crop-grid-overlay", modal);
+  const cropSnapV = $("#crop-snap-guide-v", modal);
+  const cropSnapH = $("#crop-snap-guide-h", modal);
+  const btnToggleGrid = $("#btn-toggle-crop-grid", modal);
+  const liveCanvas = $("#studio-live-canvas", modal);
+  const liveBg = $("#studio-live-bg", modal);
+  let liveCtx = liveCanvas ? liveCanvas.getContext("2d") : null;
+  let bgCtx = liveBg ? liveBg.getContext("2d") : null;
+  const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
+
+  if (E.isLiveCropActive === undefined) {
+    E.isLiveCropActive = true;
+  }
+
+  const updateLiveCropButton = () => {
+    if (!btnToggleLiveCrop) return;
+    btnToggleLiveCrop.textContent = E.isLiveCropActive ? "⚡ Live Crop: ON" : "⚡ Live Crop: OFF";
+    btnToggleLiveCrop.style.color = E.isLiveCropActive ? "var(--ac, #00e5ff)" : "";
+    if (liveCanvas) liveCanvas.style.display = E.isLiveCropActive ? "block" : "none";
+    if (liveBg) liveBg.style.display = E.isLiveCropActive ? "block" : "none";
+  };
+  updateLiveCropButton();
+
+  if (btnToggleLiveCrop) {
+    btnToggleLiveCrop.onclick = () => {
+      E.isLiveCropActive = !E.isLiveCropActive;
+      updateLiveCropButton();
+      E.showOverlayBox = E.isLiveCropActive;
+      const togBtn = $("#btn-toggle-overlay", modal);
+      if (togBtn) {
+        togBtn.textContent = E.showOverlayBox ? "🎛️ Overlay: ON" : "▶ Clean Video";
+        togBtn.classList.toggle("ghost", !E.showOverlayBox);
+      }
+      const capBox = $("#draggable-caption", modal);
+      if (capBox) capBox.style.display = (E.showOverlayBox && E.captionsEnabled) ? "block" : "none";
+      const hookBox = $("#draggable-hook", modal);
+      if (hookBox) hookBox.style.display = (E.showOverlayBox && E.hookTitle) ? "block" : "none";
+      const posChip = $("#caption-pos-chip", modal);
+      if (posChip) posChip.style.display = E.showOverlayBox ? "block" : "none";
+      if (E.isLiveCropActive) {
+        renderLivePreview();
+      }
+      toast(E.isLiveCropActive ? "Live interactive crop preview enabled" : "Showing rendered clip");
+    };
+  }
+
+  const renderLivePreview = () => {
+    if (!E.isLiveCropActive || !liveCanvas || !liveCtx || !vSrc || vSrc.readyState < 2) return;
+    const cw = 540, ch = 960;
+    const camH = Math.round((E.camH || 640) * 0.5); // 320px
+    const topPad = 50;
+    const gameH = ch - topPad - camH; // 590px
+
+    // 1. Ambient Background (rendered on liveBg with GPU CSS blur, 0 CPU overhead)
+    if (bgCtx && liveBg) {
+      try {
+        bgCtx.drawImage(vSrc, 0, 0, 270, 480);
+        liveBg.style.display = "block";
+      } catch(err){}
+    }
+
+    // 2. Crisp Tiles
+    liveCtx.clearRect(0, 0, cw, ch);
+
+    if (E.layout === "split") {
+      // Facecam Tile (top)
+      if (E.showFacecam && E.facecamBox) {
+        const [cx, cy, cwBox, chBox] = E.facecamBox;
+        if (cwBox > 10 && chBox > 10) {
+          try {
+            liveCtx.drawImage(vSrc, cx, cy, cwBox, chBox, 0, topPad, cw, camH);
+          } catch(err){}
+        }
+      }
+
+      // Gameplay Tile (bottom)
+      if (E.showGameplay && E.gameplayBox) {
+        const [gx, gy, gwBox, ghBox] = E.gameplayBox;
+        if (gwBox > 10 && ghBox > 10) {
+          try {
+            liveCtx.drawImage(vSrc, gx, gy, gwBox, ghBox, 0, topPad + camH, cw, gameH);
+          } catch(err){}
+        }
+      }
+    } else if (E.layout === "framed" || E.layout === "gameplay") {
+      const fgH = Math.round(cw * (9 / 16));
+      const fgY = Math.round((ch - fgH) / 2);
+      if (E.showGameplay && E.gameplayBox) {
+        const [gx, gy, gwBox, ghBox] = E.gameplayBox;
+        try {
+          liveCtx.drawImage(vSrc, gx, gy, gwBox, ghBox, 0, fgY, cw, fgH);
+        } catch(err){}
+      } else {
+        try {
+          liveCtx.drawImage(vSrc, 0, 0, E.frameW, E.frameH, 0, fgY, cw, fgH);
+        } catch(err){}
+      }
+    } else if (E.layout === "face" || E.layout === "irl") {
+      if (E.showFacecam && E.facecamBox) {
+        const [cx, cy, cwBox, chBox] = E.facecamBox;
+        try {
+          liveCtx.drawImage(vSrc, cx, cy, cwBox, chBox, 0, 0, cw, ch);
+        } catch(err){}
+      }
+    }
+
+    liveCanvas.style.display = "block";
+  };
+  E.renderLivePreview = renderLivePreview;
+
+  if (btnToggleGrid && gridOverlay) {
+    btnToggleGrid.onclick = () => {
+      E.showCropGrid = !E.showCropGrid;
+      gridOverlay.style.display = E.showCropGrid ? "block" : "none";
+      btnToggleGrid.textContent = E.showCropGrid ? "📐 Grid: ON" : "📐 Grid: OFF";
+      btnToggleGrid.style.color = E.showCropGrid ? "var(--ac, #00e5ff)" : "";
+      toast(E.showCropGrid ? "Rule-of-Thirds & Center Grid enabled" : "Crop Grid disabled");
+    };
+  }
+
+  let wrapW = 520, wrapH = 292.5;
+  const updateWrapMetrics = () => {
+    const rect = canvasWrap.getBoundingClientRect();
+    if (rect.width > 50) {
+      wrapW = rect.width;
+      wrapH = rect.height;
+    }
+  };
+  updateWrapMetrics();
+  window.addEventListener("resize", updateWrapMetrics);
+
+  vSrc.onloadedmetadata = () => {
+    if (vSrc.videoWidth > 100) {
+      const realW = vSrc.videoWidth;
+      const realH = vSrc.videoHeight;
+      if (Math.abs(realW - E.frameW) > 30 || Math.abs(realH - E.frameH) > 30) {
+        const rx = realW / E.frameW;
+        const ry = realH / E.frameH;
+        E.frameW = realW;
+        E.frameH = realH;
+        if (E.facecamBox) {
+          E.facecamBox = [Math.round(E.facecamBox[0] * rx), Math.round(E.facecamBox[1] * ry), Math.round(E.facecamBox[2] * rx), Math.round(E.facecamBox[3] * ry)];
+        }
+        if (E.gameplayBox) {
+          E.gameplayBox = [Math.round(E.gameplayBox[0] * rx), Math.round(E.gameplayBox[1] * ry), Math.round(E.gameplayBox[2] * rx), Math.round(E.gameplayBox[3] * ry)];
+        }
+      }
+    }
+    renderBoxes();
+    renderLivePreview();
+  };
+
+  const updatePolygonPills = () => {
+    let pills = [];
+    if (E.showFacecam && E.facecamBox) {
+      pills.push(`<span class="polygon-item-pill facecam">■ Facecam Zone <b class="del-poly" data-del="cam" title="Delete Facecam Box">✕</b></span>`);
+    }
+    if (E.showGameplay && E.gameplayBox) {
+      pills.push(`<span class="polygon-item-pill gameplay">■ Gameplay Zone <b class="del-poly" data-del="game" title="Delete Gameplay Box">✕</b></span>`);
+    }
+    if (!pills.length) {
+      pills.push(`<span class="small muted">No crop zones defined. Full frame will be used.</span>`);
+    }
+    polyList.innerHTML = pills.join("");
+
+    $$(".del-poly", polyList).forEach(b => b.onclick = (e) => {
+      e.stopPropagation();
+      const type = b.dataset.del;
+      if (type === "cam") deleteCamBox();
+      else if (type === "game") deleteGameBox();
+    });
+  };
+
+  const renderBoxes = () => {
+    updateWrapMetrics();
+    const sx = wrapW / E.frameW;
+    const sy = wrapH / E.frameH;
+
+    // Facecam box
+    if (E.showFacecam && E.facecamBox) {
+      camBox.style.display = "block";
+      camBox.style.left = `${E.facecamBox[0] * sx}px`;
+      camBox.style.top = `${E.facecamBox[1] * sy}px`;
+      camBox.style.width = `${E.facecamBox[2] * sx}px`;
+      camBox.style.height = `${E.facecamBox[3] * sy}px`;
+    } else {
+      camBox.style.display = "none";
+    }
+
+    // Gameplay box
+    if (E.showGameplay && E.gameplayBox) {
+      gameBox.style.display = "block";
+      gameBox.style.left = `${E.gameplayBox[0] * sx}px`;
+      gameBox.style.top = `${E.gameplayBox[1] * sy}px`;
+      gameBox.style.width = `${E.gameplayBox[2] * sx}px`;
+      gameBox.style.height = `${E.gameplayBox[3] * sy}px`;
+    } else {
+      gameBox.style.display = "none";
+    }
+
+    updatePolygonPills();
+    renderLivePreview();
+  };
+  renderBoxes();
+
+  // Fallback box calculations locked to vertical slot target aspect ratios
+  const getFallbackCam = () => {
+    if (E.layout === "face" || E.layout === "irl") {
+      const ch = E.frameH;
+      const cw = Math.round(ch * (9 / 16));
+      const cx = Math.max(0, Math.round((E.frameW - cw) / 2));
+      return [cx, 0, cw, ch];
+    }
+    const camH = E.camH || 640;
+    const targetAspect = 1080 / camH; // ~1.6875
+    if (E.defCam && Array.isArray(E.defCam)) {
+      const [x, y, w, h] = E.defCam;
+      const nw = Math.round(h * targetAspect);
+      return [x, y, Math.min(E.frameW - x, nw), h];
+    }
+    if (E.clip && E.clip.crop_cam) return [...E.clip.crop_cam];
+    if (E.clip && E.clip.custom_cam) return [...E.clip.custom_cam];
+    if (E.clip && E.clip.facecam && E.clip.facecam.cams && E.clip.facecam.cams[0] && E.clip.facecam.cams[0].rect) {
+      const [x, y, w, h] = E.clip.facecam.cams[0].rect;
+      const nw = Math.round(h * targetAspect);
+      return [x, y, Math.min(E.frameW - x, nw), h];
+    }
+    const ch = Math.round(E.frameH * 0.32);
+    const cw = Math.round(ch * targetAspect);
+    return [Math.round(E.frameW * 0.03), Math.round(E.frameH * 0.05), cw, ch];
+  };
+
+  const getFallbackGame = () => {
+    if (E.layout === "framed" || E.layout === "gameplay") {
+      const gh = Math.min(E.frameH, Math.round(E.frameW * (9 / 16)));
+      const gy = Math.max(0, Math.round((E.frameH - gh) / 2));
+      return [0, gy, E.frameW, gh];
+    }
+    const camH = E.camH || 640;
+    const gameH = 1920 - 100 - camH;
+    const targetAspect = 1080 / gameH; // ~0.915254
+    if (E.defGame && Array.isArray(E.defGame)) {
+      const [x, y, w, h] = E.defGame;
+      const nw = Math.round(h * targetAspect);
+      return [Math.max(0, Math.min(E.frameW - nw, x)), y, nw, h];
+    }
+    if (E.clip && E.clip.crop_game) return [...E.clip.crop_game];
+    if (E.clip && E.clip.custom_game) return [...E.clip.custom_game];
+    const gh = E.frameH;
+    const gw = Math.round(gh * targetAspect);
+    const gx = Math.max(0, Math.round((E.frameW - gw) / 2));
+    return [gx, 0, gw, gh];
+  };
+
+  // Add / Delete Box Handlers
+  const deleteCamBox = () => {
+    E.facecamBox = null;
+    E.showFacecam = false;
+    renderBoxes();
+    toast("Facecam crop zone deleted");
+  };
+  const deleteGameBox = () => {
+    E.gameplayBox = null;
+    E.showGameplay = false;
+    renderBoxes();
+    toast("Gameplay crop zone deleted");
+  };
+
+  $("#btn-del-cam-box", modal).onclick = (e) => { e.stopPropagation(); deleteCamBox(); };
+  $("#btn-del-game-box", modal).onclick = (e) => { e.stopPropagation(); deleteGameBox(); };
+
+  $("#btn-add-cam", modal).onclick = () => {
+    E.facecamBox = getFallbackCam();
+    E.showFacecam = true;
+    renderBoxes();
+    toast("Added Facecam Box (Cyan)");
+  };
+  $("#btn-add-game", modal).onclick = () => {
+    E.gameplayBox = getFallbackGame();
+    E.showGameplay = true;
+    renderBoxes();
+    toast("Added Gameplay Box (Green)");
+  };
+  $("#btn-reset-crop", modal).onclick = () => {
+    E.facecamBox = getFallbackCam();
+    E.gameplayBox = getFallbackGame();
+    E.showFacecam = true;
+    E.showGameplay = true;
+    renderBoxes();
+    toast("Reset crop zones to exact positions");
+  };
+
+  // Generic box drag & resize handler with STRICT aspect ratio locking
+  const bindBoxInteractions = (boxEl, boxKey) => {
+    let activeDrag = false, activeResize = false, hdlType = "";
+    let sPtrX = 0, sPtrY = 0, origBox = [];
+
+    boxEl.onpointerdown = (e) => {
+      if (e.target.classList.contains("crop-box-del")) return;
+      const hdl = e.target.dataset.hdl;
+      e.preventDefault();
+      origBox = [...(E[boxKey] || [0,0,100,100])];
+      sPtrX = e.clientX;
+      sPtrY = e.clientY;
+      if (hdl) {
+        activeResize = true;
+        hdlType = hdl;
+      } else {
+        activeDrag = true;
+      }
+      if (!E.isLiveCropActive) {
+        E.isLiveCropActive = true;
+        updateLiveCropButton();
+      }
+      boxEl.setPointerCapture(e.pointerId);
+    };
+
+    boxEl.onpointermove = (e) => {
+      if (!activeDrag && !activeResize) return;
+      if (!E[boxKey]) return;
+      const sx = wrapW / E.frameW;
+      const sy = wrapH / E.frameH;
+      const dx = (e.clientX - sPtrX) / sx;
+      const dy = (e.clientY - sPtrY) / sy;
+
+      if (activeDrag) {
+        let nx = Math.max(0, Math.min(E.frameW - origBox[2], origBox[0] + dx));
+        let ny = Math.max(0, Math.min(E.frameH - origBox[3], origBox[1] + dy));
+
+        let snappedX = false, snappedY = false;
+        const centerX = E.frameW / 2;
+        const boxCenterX = nx + origBox[2] / 2;
+
+        // Snap box center to screen center (X)
+        if (Math.abs(boxCenterX - centerX) < 24) {
+          nx = centerX - origBox[2] / 2;
+          snappedX = true;
+          if (cropSnapV) {
+            cropSnapV.style.left = `${(centerX / E.frameW) * 100}%`;
+            cropSnapV.style.display = "block";
+          }
+        }
+
+        // Snap box center to screen center (Y)
+        const centerY = E.frameH / 2;
+        const boxCenterY = ny + origBox[3] / 2;
+        if (Math.abs(boxCenterY - centerY) < 18) {
+          ny = centerY - origBox[3] / 2;
+          snappedY = true;
+          if (cropSnapH) {
+            cropSnapH.style.top = `${(centerY / E.frameH) * 100}%`;
+            cropSnapH.style.display = "block";
+          }
+        }
+
+        // Screen border snapping
+        if (!snappedX) {
+          if (nx < 16) { nx = 0; snappedX = true; }
+          else if (nx + origBox[2] > E.frameW - 16) { nx = E.frameW - origBox[2]; snappedX = true; }
+        }
+        if (!snappedY) {
+          if (ny < 16) { ny = 0; snappedY = true; }
+          else if (ny + origBox[3] > E.frameH - 16) { ny = E.frameH - origBox[3]; snappedY = true; }
+        }
+
+        if (!snappedX && cropSnapV) cropSnapV.style.display = "none";
+        if (!snappedY && cropSnapH) cropSnapH.style.display = "none";
+
+        E[boxKey][0] = Math.round(nx);
+        E[boxKey][1] = Math.round(ny);
+      } else if (activeResize) {
+        let [x, y, w, h] = origBox;
+        const isGame = (boxKey === "gameplayBox");
+        const camH = E.camH || 640;
+        const gameH = 1920 - 100 - camH;
+        let targetAspect = isGame ? (1080 / gameH) : (1080 / camH);
+        if (isGame && (E.layout === "framed" || E.layout === "gameplay")) {
+          targetAspect = 16 / 9; // Framed 16:9 gameplay aspect ratio
+        } else if (!isGame && (E.layout === "face" || E.layout === "irl")) {
+          targetAspect = 9 / 16; // Full portrait 9:16 aspect ratio
+        }
+
+        if (hdlType === "se") {
+          let nw = Math.max(80, Math.min(E.frameW - x, origBox[2] + dx));
+          let nh = nw / targetAspect;
+          if (y + nh > E.frameH) {
+            nh = E.frameH - y;
+            nw = nh * targetAspect;
+          }
+          w = nw;
+          h = nh;
+        } else if (hdlType === "sw") {
+          const right = origBox[0] + origBox[2];
+          let nw = Math.max(80, Math.min(right, origBox[2] - dx));
+          let nh = nw / targetAspect;
+          if (y + nh > E.frameH) {
+            nh = E.frameH - y;
+            nw = nh * targetAspect;
+          }
+          w = nw;
+          h = nh;
+          x = right - w;
+        } else if (hdlType === "ne") {
+          const bot = origBox[1] + origBox[3];
+          let nw = Math.max(80, Math.min(E.frameW - origBox[0], origBox[2] + dx));
+          let nh = nw / targetAspect;
+          if (bot - nh < 0) {
+            nh = bot;
+            nw = nh * targetAspect;
+          }
+          w = nw;
+          h = nh;
+          y = bot - h;
+        } else if (hdlType === "nw") {
+          const right = origBox[0] + origBox[2];
+          const bot = origBox[1] + origBox[3];
+          let nw = Math.max(80, Math.min(right, origBox[2] - dx));
+          let nh = nw / targetAspect;
+          if (bot - nh < 0) {
+            nh = bot;
+            nw = nh * targetAspect;
+          }
+          w = nw;
+          h = nh;
+          x = right - w;
+          y = bot - h;
+        }
+        E[boxKey] = [Math.round(x), Math.round(y), Math.round(w), Math.round(h)];
+      }
+      renderBoxes();
+    };
+
+    const stopInteractions = (e) => {
+      activeDrag = false;
+      activeResize = false;
+      if (cropSnapV) cropSnapV.style.display = "none";
+      if (cropSnapH) cropSnapH.style.display = "none";
+      try { boxEl.releasePointerCapture(e.pointerId); } catch(err){}
+    };
+    boxEl.onpointerup = stopInteractions;
+    boxEl.onpointercancel = stopInteractions;
+  };
+
+  bindBoxInteractions(camBox, "facecamBox");
+  bindBoxInteractions(gameBox, "gameplayBox");
+
+  // Layout switcher
+  $$("#ed-layout-seg button", modal).forEach(b => b.onclick = () => {
+    $$("#ed-layout-seg button", modal).forEach(x => x.classList.toggle("on", x === b));
+    E.layout = b.dataset.v;
+    if (E.layout === "framed" || E.layout === "gameplay") {
+      E.showFacecam = false;
+      E.showGameplay = true;
+      E.gameplayBox = getFallbackGame();
+    } else if (E.layout === "face") {
+      E.showFacecam = true;
+      E.showGameplay = false;
+      E.facecamBox = getFallbackCam();
+    } else if (E.layout === "split") {
+      E.showFacecam = true;
+      E.showGameplay = true;
+      E.facecamBox = getFallbackCam();
+      E.gameplayBox = getFallbackGame();
+    }
+    renderBoxes();
+    if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+  });
 }
-async function setStatus(job, i, st) {
-  try { await api(`/api/jobs/${job.id}/clips/${i}/status`, { method: "POST", body: { status: st } }); job.clips[i].status = st; renderClipsKeepScroll(); refresh(); } catch (e) { toast(e.message, true); }
+
+/* --- Submodule 4: 20-Minute Timeline Trim & Filmstrip Scrubber --- */
+function initTimelineTrimScrubber(E, modal) {
+  const barWrap = $("#filmstrip-bar-wrap", modal);
+  const thumbsWrap = $("#filmstrip-thumbs", modal);
+  const dimL = $("#trim-dim-left", modal);
+  const dimR = $("#trim-dim-right", modal);
+  const hl = $("#trim-highlight", modal);
+  const hdlStart = $("#trim-handle-start", modal);
+  const hdlEnd = $("#trim-handle-end", modal);
+  const playhead = $("#trim-playhead", modal);
+  const durBadge = $("#ed-trim-duration-badge", modal);
+  const headDurBadge = $("#ed-header-dur-badge", modal);
+  const inpStart = $("#inp-start-sec", modal);
+  const inpEnd = $("#inp-end-sec", modal);
+  const rangeTxt = $("#ed-active-range-txt", modal);
+  const spanInfo = $("#ed-span-info", modal);
+  const vVert = $("#studio-vert-video", modal);
+
+  // Generate 16 filmstrip preview frames
+  const thumbUrl = E.posterMedia;
+  thumbsWrap.innerHTML = Array(16).fill(0).map(() => `<img src="${thumbUrl}" class="filmstrip-frame" alt="">`).join("");
+
+  // 20-Minute window: 10 minutes (600s) before start, and 10 minutes (600s) after end
+  const tMin = Math.max(0, E.start - 600);
+  const tMax = E.end + 600;
+  const totalSpan = Math.max(30, tMax - tMin);
+
+  spanInfo.textContent = `20-Min Stream Window: ${fmt(tMin)} → ${fmt(tMax)}`;
+
+  const renderTrim = () => {
+    const pStart = ((E.start - tMin) / totalSpan) * 100;
+    const pEnd = ((E.end - tMin) / totalSpan) * 100;
+    const pWidth = Math.max(1, pEnd - pStart);
+
+    dimL.style.width = `${pStart}%`;
+    hl.style.left = `${pStart}%`;
+    hl.style.width = `${pWidth}%`;
+    dimR.style.left = `${pEnd}%`;
+    dimR.style.width = `${100 - pEnd}%`;
+    hdlStart.style.left = `calc(${pStart}% - 8px)`;
+    hdlEnd.style.left = `calc(${pEnd}% - 8px)`;
+
+    E.duration = Math.max(1, E.end - E.start);
+    durBadge.textContent = `${E.duration.toFixed(1)}s Duration`;
+    headDurBadge.textContent = `${Math.round(E.duration)}s`;
+    inpStart.value = E.start.toFixed(2);
+    inpEnd.value = E.end.toFixed(2);
+    rangeTxt.textContent = `${fmt(E.start)} → ${fmt(E.end)}`;
+  };
+  renderTrim();
+
+  // 1. Playhead positioner and live time bubble
+  const bubble = $("#playhead-time-bubble", playhead);
+  const updatePlayhead = (absTime) => {
+    const curT = Math.max(tMin, Math.min(tMax, absTime));
+    const pCur = ((curT - tMin) / totalSpan) * 100;
+    playhead.style.left = `${pCur}%`;
+    if (bubble) bubble.textContent = fmt(curT);
+  };
+  E.updatePlayhead = updatePlayhead;
+  updatePlayhead(E.start + (vVert ? (vVert.currentTime || 0) : 0));
+
+  // 2. Direct timeline scrubbing & playhead dragging
+  let draggingStart = false, draggingEnd = false, draggingRegion = false, draggingPlayhead = false;
+  let sPtrX = 0, origS = E.start, origE = E.end;
+
+  const seekToClientX = (clientX) => {
+    const rect = barWrap.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const clickTime = tMin + ratio * totalSpan;
+    const clampedAbs = Math.max(E.start, Math.min(E.end, clickTime));
+    const targetOffset = Math.max(0, clampedAbs - E.start);
+
+    vVert.currentTime = targetOffset;
+    const vSrc = $("#crop-source-player", modal);
+    if (vSrc) vSrc.currentTime = targetOffset;
+
+    updatePlayhead(clampedAbs);
+    if (typeof E.renderCaptionForTime === "function") {
+      E.renderCaptionForTime(targetOffset, true);
+    }
+    if (typeof E.renderLivePreview === "function") {
+      E.renderLivePreview();
+    }
+    const timeDisp = $("#ed-time-display", modal);
+    if (timeDisp) timeDisp.textContent = `${fmt(clampedAbs)} / ${fmt(E.end)}`;
+  };
+
+  const startPlayheadDrag = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    draggingPlayhead = true;
+    seekToClientX(e.clientX);
+    try { playhead.setPointerCapture(e.pointerId); } catch(err){}
+  };
+  playhead.onpointerdown = startPlayheadDrag;
+  playhead.onmousedown = startPlayheadDrag;
+
+  hdlStart.onpointerdown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    draggingStart = true;
+    sPtrX = e.clientX;
+    origS = E.start;
+    try { hdlStart.setPointerCapture(e.pointerId); } catch(err){}
+  };
+  hdlEnd.onpointerdown = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    draggingEnd = true;
+    sPtrX = e.clientX;
+    origE = E.end;
+    try { hdlEnd.setPointerCapture(e.pointerId); } catch(err){}
+  };
+
+  hl.onpointerdown = (e) => {
+    if (e.target === hdlStart || e.target === hdlEnd || e.target === playhead || playhead.contains(e.target)) return;
+    e.preventDefault();
+    seekToClientX(e.clientX);
+    draggingPlayhead = true;
+    try { hl.setPointerCapture(e.pointerId); } catch(err){}
+  };
+  hl.onmousedown = (e) => {
+    if (e.target === hdlStart || e.target === hdlEnd || e.target === playhead || playhead.contains(e.target)) return;
+    e.preventDefault();
+    seekToClientX(e.clientX);
+    draggingPlayhead = true;
+  };
+
+  barWrap.onpointerdown = (e) => {
+    if (e.target === hdlStart || e.target === hdlEnd) return;
+    e.preventDefault();
+    seekToClientX(e.clientX);
+    draggingPlayhead = true;
+    try { barWrap.setPointerCapture(e.pointerId); } catch(err){}
+  };
+  barWrap.onmousedown = (e) => {
+    if (e.target === hdlStart || e.target === hdlEnd) return;
+    e.preventDefault();
+    seekToClientX(e.clientX);
+    draggingPlayhead = true;
+  };
+
+  const onPointerMove = (e) => {
+    if (draggingPlayhead) {
+      seekToClientX(e.clientX);
+      return;
+    }
+    if (!draggingStart && !draggingEnd && !draggingRegion) return;
+    const barWidth = barWrap.clientWidth || 500;
+    const dt = ((e.clientX - sPtrX) / barWidth) * totalSpan;
+    if (draggingStart) {
+      E.start = Math.max(tMin, Math.min(E.end - 3.0, origS + dt));
+    } else if (draggingEnd) {
+      E.end = Math.max(E.start + 3.0, Math.min(tMax, origE + dt));
+    } else if (draggingRegion) {
+      const dur = origE - origS;
+      let newS = Math.max(tMin, Math.min(tMax - dur, origS + dt));
+      E.start = newS;
+      E.end = newS + dur;
+    }
+    renderTrim();
+    updatePlayhead(E.start + (vVert ? (vVert.currentTime || 0) : 0));
+  };
+
+  const onPointerUp = (e) => {
+    if (draggingPlayhead) {
+      draggingPlayhead = false;
+      try { playhead.releasePointerCapture(e.pointerId); } catch(err){}
+      try { hl.releasePointerCapture(e.pointerId); } catch(err){}
+      try { barWrap.releasePointerCapture(e.pointerId); } catch(err){}
+    }
+    if (draggingStart) { draggingStart = false; try { hdlStart.releasePointerCapture(e.pointerId); } catch(err){} }
+    if (draggingEnd) { draggingEnd = false; try { hdlEnd.releasePointerCapture(e.pointerId); } catch(err){} }
+    if (draggingRegion) { draggingRegion = false; try { hl.releasePointerCapture(e.pointerId); } catch(err){} }
+  };
+
+  barWrap.addEventListener("pointermove", onPointerMove);
+  barWrap.addEventListener("pointerup", onPointerUp);
+  barWrap.addEventListener("pointercancel", onPointerUp);
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("mousemove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("mouseup", onPointerUp);
+
+  // Manual inputs & nudges
+  inpStart.onchange = () => { E.start = Math.max(0, Math.min(E.end - 3, parseFloat(inpStart.value) || 0)); renderTrim(); };
+  inpEnd.onchange = () => { E.end = Math.max(E.start + 3, parseFloat(inpEnd.value) || (E.start + 15)); renderTrim(); };
+  $("#btn-start-minus", modal).onclick = () => { E.start = Math.max(0, E.start - 0.5); renderTrim(); };
+  $("#btn-start-plus", modal).onclick = () => { E.start = Math.min(E.end - 3, E.start + 0.5); renderTrim(); };
+  $("#btn-end-minus", modal).onclick = () => { E.end = Math.max(E.start + 3, E.end - 0.5); renderTrim(); };
+  $("#btn-end-plus", modal).onclick = () => { E.end = E.end + 0.5; renderTrim(); };
+
+  // Minute-level and second-level expansion buttons
+  $("#btn-min-back-1m", modal).onclick = () => { E.start = Math.max(tMin, E.start - 60.0); renderTrim(); toast(`Start expanded to ${fmt(E.start)} (-1 min)`); };
+  $("#btn-min-back-10s", modal).onclick = () => { E.start = Math.max(tMin, E.start - 10.0); renderTrim(); toast(`Start expanded to ${fmt(E.start)} (-10s)`); };
+  $("#btn-min-fwd-10s", modal).onclick = () => { E.end = Math.min(tMax, E.end + 10.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+10s)`); };
+  $("#btn-min-fwd-1m", modal).onclick = () => { E.end = Math.min(tMax, E.end + 60.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+1 min)`); };
+  $("#btn-min-fwd-5m", modal).onclick = () => { E.end = Math.min(tMax, E.end + 300.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+5 min)`); };
 }
-async function rerender(job, i, el) {
-  const layout = $("[data-lay] .on", el).dataset.v, hook = $("[data-hook]", el).value;
-  try { await api(`/api/jobs/${job.id}/clips/${i}/rerender`, { method: "POST", body: { layout, hook_title: hook } }); job.clips[i].busy = true; renderClipsKeepScroll(); toast("Re-rendering in the background"); } catch (e) { toast(e.message, true); }
+
+/* --- Submodule 5: Hook Banner & AI Post Text Rewriter --- */
+function initHookAndPostEditor(E, modal) {
+  const hookInp = $("#ed-hook-input", modal);
+  const hookBox = $("#draggable-hook", modal);
+  const hookTextSpan = $("#hook-banner-text", hookBox);
+  const topTitle = $("#ed-top-title", modal);
+  const guideV = $("#snap-guide-v", modal);
+  const guideH = $("#snap-guide-h", modal);
+  const hookFontRange = $("#ed-hook-fontsize-range", modal);
+  const hookFontVal = $("#ed-hook-fontsize-val", modal);
+
+  const phoneWrap = $("#phone-preview-wrap", modal);
+  let pwW = 290, pwH = 515;
+  const updatePhoneMetrics = () => {
+    if (phoneWrap) {
+      const r = phoneWrap.getBoundingClientRect();
+      if (r.width > 50) { pwW = r.width; pwH = r.height; }
+    }
+  };
+  updatePhoneMetrics();
+  window.addEventListener("resize", updatePhoneMetrics);
+
+  const updateHookPos = (snapped = false) => {
+    updatePhoneMetrics();
+    const sx = pwW / 1080;
+    const sy = pwH / 1920;
+    if (hookBox) {
+      hookBox.style.left = `${(E.hookX || 540) * sx}px`;
+      hookBox.style.top = `${(E.hookY || 140) * sy}px`;
+      hookBox.style.display = (E.hookTitle && E.showOverlayBox) ? "block" : "none";
+    }
+  };
+  updateHookPos();
+
+  // Hook dragging and corner resizing
+  if (hookBox) {
+    let dragging = false, resizing = false, hdlType = "";
+    let startPtrX = 0, startPtrY = 0;
+    let startHookX = 540, startHookY = 140, startHookFontSize = 56;
+
+    hookBox.onpointerdown = (e) => {
+      if (e.target.classList.contains("hook-del-btn")) return;
+      e.preventDefault();
+      updatePhoneMetrics();
+      const sx = pwW / 1080;
+      const sy = pwH / 1920;
+      startPtrX = e.clientX;
+      startPtrY = e.clientY;
+      startHookX = E.hookX || 540;
+      startHookY = E.hookY || 140;
+      startHookFontSize = E.hookFontSize || 56;
+
+      const hhdl = e.target.dataset.hhdl;
+      if (hhdl) {
+        resizing = true;
+        hdlType = hhdl;
+      } else {
+        dragging = true;
+        hookBox.classList.add("dragging");
+      }
+      if (!E.isLiveCropActive) {
+        E.isLiveCropActive = true;
+        const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
+        if (btnToggleLiveCrop) {
+          btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
+          btnToggleLiveCrop.style.color = "var(--ac, #00e5ff)";
+        }
+        const liveCanvas = $("#studio-live-canvas", modal);
+        if (liveCanvas) liveCanvas.style.display = "block";
+        const liveBg = $("#studio-live-bg", modal);
+        if (liveBg) liveBg.style.display = "block";
+        if (typeof E.renderLivePreview === "function") E.renderLivePreview();
+      }
+      hookBox.setPointerCapture(e.pointerId);
+    };
+
+    hookBox.onpointermove = (e) => {
+      const sx = pwW / 1080;
+      const sy = pwH / 1920;
+      if (resizing) {
+        const dx = (e.clientX - startPtrX) / sx;
+        const dy = (e.clientY - startPtrY) / sy;
+        let factor = 0;
+        if (hdlType === "se") factor = (dx + dy) * 0.15;
+        else if (hdlType === "sw") factor = (-dx + dy) * 0.15;
+        else if (hdlType === "ne") factor = (dx - dy) * 0.15;
+        else if (hdlType === "nw") factor = (-dx - dy) * 0.15;
+
+        const newSize = Math.max(28, Math.min(100, Math.round(startHookFontSize + factor)));
+        E.hookFontSize = newSize;
+        if (hookFontRange) hookFontRange.value = newSize;
+        if (hookFontVal) hookFontVal.textContent = `${newSize}px`;
+        if (hookTextSpan) hookTextSpan.style.fontSize = `${Math.round(newSize * 0.28)}px`;
+        return;
+      }
+
+      if (!dragging) return;
+      const dx = (e.clientX - startPtrX) / sx;
+      const dy = (e.clientY - startPtrY) / sy;
+      let targetX = Math.max(120, Math.min(960, startHookX + dx));
+      let targetY = Math.max(80, Math.min(1840, startHookY + dy));
+
+      let snappedV = false, snappedH = false;
+
+      // Magnetic snap to center X (540)
+      if (Math.abs(targetX - 540) < 32) {
+        targetX = 540;
+        snappedV = true;
+        if (guideV) {
+          guideV.style.left = `${540 * sx}px`;
+          guideV.style.display = "block";
+        }
+      } else if (guideV) {
+        guideV.style.display = "none";
+      }
+
+      // Magnetic snap to top safe, center, bottom safe
+      const snapYTargets = [140, 960, 1700];
+      for (const syTarget of snapYTargets) {
+        if (Math.abs(targetY - syTarget) < 30) {
+          targetY = syTarget;
+          snappedH = true;
+          if (guideH) {
+            guideH.style.top = `${syTarget * sy}px`;
+            guideH.style.display = "block";
+          }
+          break;
+        }
+      }
+      if (!snappedH && guideH) guideH.style.display = "none";
+
+      E.hookX = targetX;
+      E.hookY = targetY;
+      updateHookPos(snappedV || snappedH);
+    };
+
+    const stopHookDrag = (e) => {
+      dragging = false;
+      resizing = false;
+      hookBox.classList.remove("dragging");
+      if (guideV) guideV.style.display = "none";
+      if (guideH) guideH.style.display = "none";
+      try { hookBox.releasePointerCapture(e.pointerId); } catch(err){}
+      updateHookPos(false);
+    };
+    hookBox.onpointerup = stopHookDrag;
+    hookBox.onpointercancel = stopHookDrag;
+  }
+
+  // Hook font size slider
+  if (hookFontRange) {
+    hookFontRange.oninput = () => {
+      E.hookFontSize = parseInt(hookFontRange.value, 10);
+      if (hookFontVal) hookFontVal.textContent = `${E.hookFontSize}px`;
+      if (hookTextSpan) hookTextSpan.style.fontSize = `${Math.round(E.hookFontSize * 0.28)}px`;
+    };
+  }
+
+  // Quick snap buttons for hook banner
+  const btnHookTop = $("#btn-hook-snap-top", modal);
+  const btnHookCenter = $("#btn-hook-snap-center", modal);
+  const btnHookBottom = $("#btn-hook-snap-bottom", modal);
+  if (btnHookTop) btnHookTop.onclick = () => { E.hookX = 540; E.hookY = 140; updateHookPos(); };
+  if (btnHookCenter) btnHookCenter.onclick = () => { E.hookX = 540; E.hookY = 960; updateHookPos(); };
+  if (btnHookBottom) btnHookBottom.onclick = () => { E.hookX = 540; E.hookY = 1700; updateHookPos(); };
+
+  hookInp.oninput = () => {
+    E.hookTitle = hookInp.value;
+    if (hookTextSpan) hookTextSpan.textContent = E.hookTitle;
+    if (hookBox) hookBox.style.display = (E.hookTitle && E.showOverlayBox) ? "block" : "none";
+    if (topTitle) topTitle.textContent = E.hookTitle || E.fn;
+  };
+
+  const removeHook = () => {
+    hookInp.value = "";
+    E.hookTitle = "";
+    if (hookBox) hookBox.style.display = "none";
+    if (hookTextSpan) hookTextSpan.textContent = "";
+    if (topTitle) topTitle.textContent = E.fn;
+    toast("Hook title banner removed");
+  };
+
+  const btnDelHook = $("#btn-del-hook", modal);
+  if (btnDelHook) {
+    btnDelHook.onpointerdown = (e) => { e.stopPropagation(); };
+    btnDelHook.onclick = (e) => { e.stopPropagation(); removeHook(); };
+  }
+  const btnClearHook = $("#btn-clear-hook", modal);
+  if (btnClearHook) btnClearHook.onclick = removeHook;
+  const btnSecDelHook = $("#btn-sec-del-hook", modal);
+  if (btnSecDelHook) btnSecDelHook.onclick = removeHook;
+
+  const titleInp = $("#ed-post-title", modal);
+  const descInp = $("#ed-post-desc", modal);
+  const tagsInp = $("#ed-post-tags", modal);
+  if (titleInp) titleInp.oninput = () => { E.title = titleInp.value; };
+  if (descInp) descInp.oninput = () => { E.description = descInp.value; };
+  if (tagsInp) tagsInp.oninput = () => { E.hashtags = tagsInp.value; };
+
+  // AI Rewriter execution
+  const aiBtn = $("#ed-ai-write-btn", modal);
+  if (aiBtn) {
+    aiBtn.onclick = async () => {
+      const origHtml = aiBtn.innerHTML;
+      aiBtn.innerHTML = '<div class="spin"></div> Rewriting with AI...';
+      aiBtn.disabled = true;
+      try {
+        const res = await api("/api/clips/ai-rewrite", {
+          method: "POST",
+          body: {
+            transcript: E.clip.transcript || "",
+            hook_title: E.hookTitle || E.title
+          }
+        });
+        if (res && res.title) {
+          E.title = res.title;
+          E.description = res.description || E.description;
+          E.hashtags = res.hashtags || E.hashtags;
+          if (titleInp) titleInp.value = E.title;
+          if (descInp) descInp.value = E.description;
+          if (tagsInp) tagsInp.value = E.hashtags;
+          toast("Generated fresh viral post metadata!");
+        }
+      } catch (e) {
+        toast("AI rewrite failed: " + e.message, true);
+      } finally {
+        aiBtn.innerHTML = origHtml;
+        aiBtn.disabled = false;
+      }
+    };
+  }
 }
-function renderClipsKeepScroll() { const y = main.scrollTop; renderClips(); main.scrollTop = y; }
+
+/* --- Submodule 6: Save & Re-Make Clip Execution --- */
+function initRemakeExecution(E, modal) {
+  const remakeBtn = $("#ed-remake-btn", modal);
+  const vVert = $("#studio-vert-video", modal);
+  const progCard = $("#ed-remake-progress-card", modal);
+  const progTxt = $("#ed-remake-status-txt", modal);
+  const progPct = $("#ed-remake-pct-badge", modal);
+  const progBar = $("#ed-remake-progress-bar", modal);
+  const progElapsed = $("#ed-remake-elapsed-txt", modal);
+
+  remakeBtn.onclick = async () => {
+    if (E.isRemaking) return;
+    E.isRemaking = true;
+    const origHtml = remakeBtn.innerHTML;
+    remakeBtn.innerHTML = '<div class="spin" style="width:14px;height:14px"></div> <span>Re-making on GPU (0%)...</span>';
+    remakeBtn.style.opacity = "0.9";
+
+    if (progCard) {
+      progCard.style.display = "block";
+      if (progBar) progBar.style.width = "5%";
+      if (progTxt) progTxt.textContent = "Starting NVENC GPU render...";
+      if (progPct) progPct.textContent = "0%";
+      if (progElapsed) progElapsed.textContent = "Elapsed: 0s";
+    }
+
+    const payload = {
+      layout: E.layout,
+      hook_title: E.hookTitle,
+      hook_x: Math.round(E.hookX !== undefined ? E.hookX : 540),
+      hook_y: Math.round(E.hookY !== undefined ? E.hookY : 140),
+      hook_font_size: Math.round(E.hookFontSize !== undefined ? E.hookFontSize : 56),
+      preset: E.preset,
+      start_seconds: E.start,
+      end_seconds: E.end,
+      captions_enabled: E.captionsEnabled,
+      caption_glow: E.captionGlow !== false,
+      caption_x: Math.round(E.captionX),
+      caption_y: Math.round(E.captionY),
+      font_size: Math.round(E.fontSize),
+      custom_cam: E.showFacecam ? E.facecamBox : null,
+      custom_game: E.showGameplay ? E.gameplayBox : null,
+      title: E.title,
+      description: E.description,
+      hashtags: E.hashtags
+    };
+
+    try {
+      const endpoint = E.isLive
+        ? `/api/live/clips/${encodeURIComponent(E.fn)}/rerender`
+        : `/api/jobs/${E.jid}/clips/${E.idx}/rerender`;
+
+      await api(endpoint, { method: "POST", body: payload });
+      toast("Re-make started on NVENC GPU! Re-rendering in background...");
+
+      const reqStartTime = Date.now();
+      let attempts = 0;
+      const pollTimer = setInterval(async () => {
+        attempts++;
+        const elapsed = Math.round((Date.now() - reqStartTime) / 1000);
+        if (progElapsed) progElapsed.textContent = `Elapsed: ${elapsed}s`;
+
+        try {
+          let updated = null;
+          if (E.isLive) {
+            const lData = await api("/api/live");
+            updated = (lData.clips || []).find(c => c.filename === E.fn || (c.path && c.path.includes(E.fn)));
+          } else {
+            const jData = await api("/api/jobs");
+            const job = (jData || []).find(j => j.id === E.jid);
+            updated = job ? (job.clips || [])[E.idx] : null;
+          }
+
+          if (updated) {
+            const pct = typeof updated.progress === "number" ? Math.round(updated.progress) : 0;
+            const statusTxt = updated.status_text || (pct > 0 ? `Rendering 9:16 vertical on NVENC GPU (${pct}%)` : `Re-making on GPU (${elapsed}s)...`);
+
+            if (progBar) progBar.style.width = `${Math.max(5, pct)}%`;
+            if (progPct) progPct.textContent = `${pct}%`;
+            if (progTxt) progTxt.textContent = statusTxt;
+            remakeBtn.innerHTML = `<div class="spin" style="width:14px;height:14px"></div> <span>Re-making on GPU (${pct ? pct + '%' : elapsed + 's'})...</span>`;
+
+            if (updated.error) {
+              clearInterval(pollTimer);
+              remakeBtn.innerHTML = origHtml;
+              remakeBtn.style.opacity = "";
+              E.isRemaking = false;
+              if (progCard) progCard.style.display = "none";
+              toast("Re-make failed: " + updated.error, true);
+              return;
+            }
+
+            // Once finished
+            if (!updated.busy && attempts >= 2) {
+              clearInterval(pollTimer);
+              finishRemake(updated);
+              return;
+            }
+          }
+        } catch(err){}
+
+        if (attempts > 120) {
+          clearInterval(pollTimer);
+          remakeBtn.innerHTML = origHtml;
+          remakeBtn.style.opacity = "";
+          E.isRemaking = false;
+          if (progCard) progCard.style.display = "none";
+          toast("Re-make timed out after 3 minutes", true);
+        }
+      }, 1000);
+
+      const finishRemake = (updatedClip) => {
+        E.isRemaking = false;
+        remakeBtn.innerHTML = '<span>✓ Saved & Re-Made!</span>';
+        remakeBtn.style.background = "#00ff66";
+        remakeBtn.style.opacity = "";
+        if (progBar) progBar.style.width = "100%";
+        if (progPct) progPct.textContent = "100%";
+        if (progTxt) progTxt.textContent = "✓ Saved & Re-Made successfully! Reloading video...";
+        toast("✓ Clip successfully re-made and rendered!");
+
+        // Switch from live crop canvas back to freshly rendered vertical video
+        const liveCanvas = $("#studio-live-canvas", modal);
+        if (liveCanvas) liveCanvas.style.display = "none";
+        const liveBg = $("#studio-live-bg", modal);
+        if (liveBg) liveBg.style.display = "none";
+        E.isLiveCropActive = false;
+        const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
+        if (btnToggleLiveCrop) {
+          btnToggleLiveCrop.textContent = "⚡ Live Crop: OFF";
+          btnToggleLiveCrop.style.color = "";
+        }
+
+        // Hide interactive overlays so the user views the pristine rendered video with burned text
+        E.showOverlayBox = false;
+        const togBtn = $("#btn-toggle-overlay", modal);
+        if (togBtn) {
+          togBtn.textContent = "▶ Clean Video";
+          togBtn.classList.add("ghost");
+        }
+        const capBox = $("#draggable-caption", modal);
+        if (capBox) capBox.style.display = "none";
+        const hookBox = $("#draggable-hook", modal);
+        if (hookBox) hookBox.style.display = "none";
+        const posChip = $("#caption-pos-chip", modal);
+        if (posChip) posChip.style.display = "none";
+
+        // Refresh preview video with cache buster
+        const updatedPath = (updatedClip && updatedClip.path) || E.clip.path;
+        vVert.src = media(updatedPath, Date.now());
+        vVert.poster = poster(updatedPath, Date.now());
+        vVert.load();
+        vVert.play().catch(()=>{});
+
+        if (updatedClip) Object.assign(E.clip, updatedClip);
+        refresh();
+
+        setTimeout(() => {
+          remakeBtn.innerHTML = origHtml;
+          remakeBtn.style.background = "";
+          if (progCard) progCard.style.display = "none";
+        }, 4000);
+      };
+
+    } catch (e) {
+      E.isRemaking = false;
+      remakeBtn.innerHTML = origHtml;
+      remakeBtn.style.opacity = "";
+      if (progCard) progCard.style.display = "none";
+      toast("Re-make failed: " + e.message, true);
+    }
+  };
+}
+
 let lastClipSig = "";
 function updateClipsLive() {
-  const jobs = clipJobs();
-  const job = jobs.find(j => j.id === S.arg);
-  if (!job) { if (jobs.length && !document.activeElement.matches("input")) renderClips(); return; }
-  const activeVid = $("#cliplist video:not([paused])");
-  if (activeVid && !activeVid.ended) return; // Keep playback uninterrupted
-  const sig = job.status + "|" + (job.clips || []).length + "|" + (job.clips || []).map(c => `${c.busy}|${c.rendered_at}|${c.status}|${c.path}`).join(",");
-  if (sig !== lastClipSig && !document.activeElement.matches("input")) renderClipsKeepScroll();
+  if (S.route !== "clips") return;
+  if ($("#studio-editor-modal")) return;
+  if (document.activeElement && document.activeElement.matches("input,textarea,select")) return;
+  const activeVid = $("#main video:not([paused])");
+  if (activeVid && !activeVid.ended) return; // Don't interrupt playing video
+  const vLen = (S.jobs || []).reduce((n, j) => n + (j.clips || []).length, 0);
+  const lLen = ((S.live && S.live.clips) || []).length;
+  const sig = `${vLen}|${lLen}|${S.clipSourceFilter}|${S.clipStatusFilter}|${S.clipSearch}`;
+  if (sig !== lastClipSig) {
+    renderClipsKeepScroll();
+  }
   lastClipSig = sig;
 }
 
@@ -1919,8 +4666,13 @@ async function renderSettings() {
 document.addEventListener("keydown", e => S.keys && ["review", "clips"].includes(S.route) && S.keys(e));
 document.addEventListener("play", e => {
   if (e.target && e.target.tagName === "VIDEO") {
+    const isModal = e.target.closest("#studio-editor-modal");
     document.querySelectorAll("video").forEach(v => {
-      if (v !== e.target && !v.paused) v.pause();
+      if (isModal) {
+        if (!v.closest("#studio-editor-modal") && !v.paused) v.pause();
+      } else {
+        if (v !== e.target && !v.closest("#studio-editor-modal") && !v.paused) v.pause();
+      }
     });
   }
 }, true);

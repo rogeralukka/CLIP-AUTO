@@ -18,9 +18,27 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
+
+# Ensure repository root is on sys.path
+repo_root = str(Path(__file__).resolve().parent.parent.parent)
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+# Ensure NVIDIA DLLs are accessible
+base_nv = os.path.abspath(".venv/Lib/site-packages/nvidia")
+for pkg in ["cublas", "cudnn", "cuda_nvrtc"]:
+    p = os.path.join(base_nv, pkg, "bin")
+    if os.path.exists(p):
+        try:
+            os.add_dll_directory(p)
+        except Exception:
+            pass
+        os.environ["PATH"] = p + os.pathsep + os.environ.get("PATH", "")
 
 
 def _hms(s: str) -> float:

@@ -1,0 +1,20 @@
+{
+  "source": "data/learning/audio/streams/qSyo5d-dVzA.wav",
+  "window_start_s": 3600.0,
+  "window_minutes": 3.0,
+  "model": "qwen3:14b",
+  "utterances": 23,
+  "asr_seconds": 6.18,
+  "prompt_tokens": 553,
+  "prompt_seconds": 3.15,
+  "output_tokens": 534,
+  "output_seconds": 97.46,
+  "output_tokens_per_s": 5.5,
+  "llm_wall_seconds": 116.52,
+  "load_seconds": 13.8,
+  "model_vram_mb": 9843.5,
+  "json_valid": true,
+  "roles_returned": 23,
+  "scenes_returned": 5,
+  "all_utterances_labelled": true
+}

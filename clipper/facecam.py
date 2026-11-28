@@ -1130,6 +1130,10 @@ def cam_region(info: Optional[Dict[str, Any]], cam: Optional[Dict[str, Any]],
     its face only): head and shoulders around the face, generous enough that the person is
     not chopped, never a tight face crop.
     """
+    if info and info.get("custom_cam"):
+        c = [int(v) for v in info["custom_cam"]]
+        if len(c) == 4 and c[2] > 0 and c[3] > 0:
+            return (c[0] - c[0] % 2, c[1] - c[1] % 2, c[2] - c[2] % 2, c[3] - c[3] % 2)
     if cam and cam.get("rect"):
         return tuple(int(v) for v in cam["rect"])  # type: ignore[return-value]
     fb = (cam or {}).get("face_box") or (info or {}).get("face_box")

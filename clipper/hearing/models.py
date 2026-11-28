@@ -1,0 +1,135 @@
+"""Data models and schemas for the Hearing Engine (M1)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from typing import Dict, List, Optional, Any
+
+
+def format_timestamp(seconds: float) -> str:
+    """Format seconds as HH:MM:SS.s"""
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    return f"{h:02d}:{m:02d}:{s:04.1f}"
+
+
+@dataclass
+class SoundEvent:
+    start: float
+    end: float
+    tag: str
+    prob: float
+    music_mood: Optional[str] = None
+    music_playing: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = {"type": "event", "start": round(self.start, 2), "end": round(self.end, 2),
+             "event": self.tag, "prob": round(self.prob, 3), "music_playing": self.music_playing}
+        if self.music_mood:
+            d["music_mood"] = self.music_mood
+        return d
+
+
+@dataclass
+class SpeakerTurn:
+    start: float
+    end: float
+    speaker: str
+    live_media: str = "live"  # "live" | "media"
+    evidence: str = ""
+    is_messy_overlap: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "type": "turn",
+            "start": round(self.start, 2),
+            "end": round(self.end, 2),
+            "speaker": self.speaker,
+            "live_media": self.live_media,
+            "evidence": self.evidence,
+            "is_messy_overlap": self.is_messy_overlap,
+        }
+
+
+@dataclass
+class Utterance:
+    start: float
+    end: float
+    speaker: str
+    text: str
+    live_media: str = "live"
+    role: str = "filler"
+    emotion: str = "neutral"
+    emotion_prob: float = 0.50
+    pitch_hz: Optional[float] = None
+    pitch_vs_normal_st: Optional[float] = None
+    loudness_db: float = -30.0
+    loudness_vs_normal_db: Optional[float] = None
+    prosody_summary: str = ""
+    language: str = "en"
+    music_context: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = {
+            "type": "utterance",
+            "start": round(self.start, 2),
+            "end": round(self.end, 2),
+            "speaker": self.speaker,
+            "live_media": self.live_media,
+            "text": self.text,
+            "role": self.role,
+            "emotion": self.emotion,
+            "emotion_prob": round(self.emotion_prob, 2),
+            "pitch_hz": round(self.pitch_hz, 1) if self.pitch_hz is not None else None,
+            "pitch_vs_normal_st": self.pitch_vs_normal_st,
+            "loudness_db": round(self.loudness_db, 1),
+            "loudness_vs_normal_db": self.loudness_vs_normal_db,
+            "prosody_summary": self.prosody_summary,
+            "language": self.language,
+        }
+        if self.music_context:
+            d["music_context"] = self.music_context
+        return d
+
+    def format_line(self) -> str:
+        """Render human-readable line like:
+        01:12:03.4  SPEED [live, mic] (surprised 0.71, louder than usual) "bro WHAT did she just say"  role=reaction
+        """
+        ts = format_timestamp(self.start)
+        tag = "[live, mic]" if self.live_media == "live" else "[media]"
+        how_parts = []
+        if self.emotion:
+            how_parts.append(f"{self.emotion} {self.emotion_prob:.2f}")
+        if self.prosody_summary:
+            how_parts.append(self.prosody_summary)
+        how_str = f"({', '.join(how_parts)})" if how_parts else ""
+        
+        music_part = f"   | music: {self.music_context}" if self.music_context else ""
+        return f"{ts}  {self.speaker:<12} {tag:<11} {how_str:<32} \"{self.text}\"  role={self.role}{music_part}"
+
+
+@dataclass
+class Scene:
+    start: float
+    end: float
+    summary: str
+    participants: List[str] = field(default_factory=list)
+    mood: str = "neutral"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "type": "scene",
+            "start": round(self.start, 2),
+            "end": round(self.end, 2),
+            "summary": self.summary,
+            "participants": self.participants,
+            "mood": self.mood,
+        }
+
+    def format_line(self) -> str:
+        """Render human-readable scene line:
+        01:11:40-01:12:30  SCENE: emotional cutscene, Speed goes quiet then reacts in shock
+        """
+        ts_s = format_timestamp(self.start)
+        ts_e = format_timestamp(self.end)
+        return f"{ts_s}-{ts_e}  SCENE: {self.summary}"

@@ -120,6 +120,50 @@ def check_duplicate_job(vod_input: str, campaign_id: Optional[str]) -> Optional[
     return None
 
 
+def extract_media_metadata(url: str) -> Dict[str, str]:
+    meta = {"title": "", "thumbnail": ""}
+    if not url:
+        return meta
+    import re
+    if "youtube.com" in url or "youtu.be" in url:
+        m = re.search(r'(?:v=|\/|youtu\.be\/)([0-9A-Za-z_-]{11})', url)
+        if m:
+            vid = m.group(1)
+            meta["thumbnail"] = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            meta["title"] = f"YouTube Video ({vid})"
+    elif "twitch.tv" in url:
+        parts = url.rstrip("/").split("/")
+        meta["title"] = f"Twitch · {parts[-1]}"
+    elif "kick.com" in url:
+        parts = url.rstrip("/").split("/")
+        meta["title"] = f"Kick · {parts[-1]}"
+    else:
+        meta["title"] = os.path.basename(url)
+    return meta
+
+
+def fetch_oembed_title(url: str, job_id: str):
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            f"https://www.youtube.com/oembed?url={url}&format=json",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            data = json.loads(resp.read().decode())
+            title = data.get("title")
+            thumb = data.get("thumbnail_url")
+            if title:
+                def _update(jobs):
+                    if job_id in jobs:
+                        jobs[job_id]["title"] = title
+                        if thumb:
+                            jobs[job_id]["thumbnail"] = thumb
+                mutate_jobs(_update)
+    except Exception:
+        pass
+
+
 def add_job(
     vod_input: str,
     campaign_id: Optional[str] = None,
@@ -148,11 +192,14 @@ def add_job(
             logger.warning(f"Could not load campaign {campaign_id}: {e}")
 
     effective_preset = preset or (campaign_data.get("preset") if campaign_data else "classic_yellow")
+    init_meta = extract_media_metadata(vod_input)
 
     new_job = {
         "id": job_id,
         "is_dev_test": is_dev_test,
         "vod_input": vod_input,
+        "title": init_meta.get("title") or vod_input,
+        "thumbnail": init_meta.get("thumbnail") or "",
         "chat_input": chat_input,
         "quality": quality,
         "campaign_id": campaign_id if campaign_id != "none" else None,
@@ -190,6 +237,9 @@ def add_job(
         jobs[job_id] = new_job
 
     mutate_jobs(_add)
+    if "youtube.com" in vod_input or "youtu.be" in vod_input:
+        threading.Thread(target=fetch_oembed_title, args=(vod_input, job_id), daemon=True).start()
+
     ensure_worker_running()
     return job_id
 

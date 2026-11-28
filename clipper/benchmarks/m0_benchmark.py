@@ -18,6 +18,11 @@ import json
 from pathlib import Path
 import numpy as np
 
+# Ensure repository root is on sys.path
+repo_root = str(Path(__file__).resolve().parent.parent.parent)
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
 # Ensure NVIDIA DLLs are accessible
 base_nv = os.path.abspath(".venv/Lib/site-packages/nvidia")
 for pkg in ["cublas", "cudnn", "cuda_nvrtc"]:

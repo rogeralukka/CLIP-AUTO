@@ -1,0 +1,53 @@
+<USER_REQUEST>
+CLIP AUTO - NEW ENGINE: "HEAR, SEE, UNDERSTAND, THEN CLIP"
+
+Read all of this before starting. git pull first. Don't touch running streams or Live sessions.
+Don't delete any user data (data/ai_feedback.json, data/learning/, clips/).
+Keep the old engine working. The new engine sits behind config `engine: legacy | script`. Default stays `legacy` until I approve the switch.
+
+====================================================================
+0. WHY
+====================================================================
+The current tool clips on loudness, shouting and chat speed, reading one mixed transcript.
+It can't tell who is talking (streamer vs game character vs guest vs song), how they feel, or what is happening on screen. So clips feel random.
+New idea: first UNDERSTAND the video like a human clipper does - mostly by HEARING, plus a LIGHT visual layer - write that understanding down as a timeline "script", and only then pick moments from the script.
+
+====================================================================
+1. GLOBAL RULES (apply to every step)
+====================================================================
+R1 Measure, don't claim. Every speed/VRAM/accuracy number in a report must be measured on this laptop (RTX 5070 Ti 12 GB, Windows 11), or clearly labelled "estimate".
+R2 Every model is a swappable slot in config (e.g. hearing.diarizer: pyannote). No model is hard-wired.
+R3 License table. Keep docs/models.md listing every model: name, exact HF/GitHub id, size, license, commercial use OK (yes/no/unclear), VRAM measured, speed measured. Research-only models are allowed for now (this is a research phase) but must be marked "research-only" in the table and in config. Verify each license from the official model card. Don't guess.
+R4 GPU memory: 12 GB total. Process STAGE BY STAGE over the whole file: load model A, run it over everything, unload, then model B. Never swap models per chunk. Report peak VRAM per stage.
+R5 PyTorch must be a CUDA build that supports RTX 50-series (Blackwell
+<truncated 10353 bytes>
+TONE M4 - LIVE MODE
+====================================================================
+Non-live videos/VODs: always the full heavy engine.
+Live: 
+ - LIGHT layer in real time on the rolling buffer: VAD, voice fingerprints + online speaker linking, sound events, faster-whisper turbo on speech, cheap sight layer at 2 fps. It only flags "something may be happening".
+ - HEAVY re-check: each flagged span (+/- 3 min) goes through the full engine (H1-H8 + description layer + judge) within a few minutes, and that decides the clip.
+ - After the stream ends: optional full heavy sweep over the whole recording to catch missed moments; dedupe against clips already made.
+Report: does light keep up in real time (measured), delay from moment to finished clip, GPU use during a live run.
+
+====================================================================
+8. MILESTONE M5 - STUDIO
+====================================================================
+- Script viewer: scrollable timeline of the script with speaker colours, scenes, emotions and screen lines; click a line to jump the video there.
+- Moment list: the one-sentence event, length, flags, pieces; keep/skip buttons that log to data/decisions.jsonl (never wiped).
+- Voice/face naming: rename GUEST_A etc. from the UI.
+- Engine switch legacy/script in settings.
+
+====================================================================
+9. DO NOT
+====================================================================
+- Don't clip on loudness, chat speed or screaming alone. They may appear in the script as evidence, never as the trigger.
+- Don't drop game/NPC voices; tag them.
+- Don't invent numbers, benchmarks or repo facts. If you didn't run or open it, say so.
+- Don't add B-roll, sound effects, memes or zoom effects in this project.
+- Don't change Publish, Bounties or the old engine except where integration needs it.
+Start with M0. Stop after each milestone and wait for me.
+</USER_REQUEST>
+<ADDITIONAL_METADATA>
+The current local time is: 2026-11-21T09:08:44+05:30.
+</ADDITIONAL_METADATA>

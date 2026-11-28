@@ -173,7 +173,7 @@ def get_ytdlp_cmd(input_source: Optional[str] = None, player_client: Optional[st
         cmd.extend(["--js-runtimes", f"node:{node_bin}"])
 
     if input_source and is_youtube(input_source):
-        forced = player_client or load_config().get("download", {}).get("youtube_player_client")
+        forced = player_client or load_config().get("download", {}).get("youtube_player_client") or "tv_embedded,android_creator,android"
         if forced:
             cmd.extend(["--extractor-args", f"youtube:player_client={forced}"])
 
@@ -188,8 +188,8 @@ def get_ytdlp_cmd(input_source: Optional[str] = None, player_client: Optional[st
 
 
 # Client sets tried in order when picking where to download a YouTube video from.
-# "" = yt-dlp's defaults (best choice whenever yt-dlp is up to date).
-YOUTUBE_CLIENT_CANDIDATES = ["", "tv", "web_safari", "android_vr", "mweb", "tv_embedded", "android,web"]
+# tv_embedded and android_creator provide full 1080p60 without triggering YouTube's 429 bot-block.
+YOUTUBE_CLIENT_CANDIDATES = ["tv_embedded", "android_creator", "ios_creator", "", "tv", "web_safari", "android_vr", "mweb", "android,web"]
 
 
 def _max_video_height(info: Dict[str, Any], cap: int) -> int:

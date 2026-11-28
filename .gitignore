@@ -87,4 +87,11 @@ CLIP_AUTO_Conversation_Transcript.pdf
 chat_transcript.html
 generate_chat_pdf.py
 
+# Local scratch and test artifacts
+scratch/
+test_audio.m4a
+data/scripts/
+
+
+
 

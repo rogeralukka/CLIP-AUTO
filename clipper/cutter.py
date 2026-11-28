@@ -523,6 +523,11 @@ def render_vertical_clip(
         x, y, w, h = rect
         aspect_cell = float(cell_w) / float(max(1, band_h))
 
+        if facecam_info and facecam_info.get("custom_cam"):
+            # Explicit user crop rectangle: honor user's exact bounding box (x, y, w, h)
+            parts = [f"[{src_label}] crop={w}:{h}:{x}:{y},scale={cell_w}:{band_h}:force_original_aspect_ratio=increase:{L},crop={cell_w}:{band_h},setsar=1 [{out}]"]
+            return parts, "src", cell_w, band_h
+
         # Center of face / cam
         fb = (facecam_info or {}).get("face_box")
         if fb and (x <= fb[0] + fb[2] / 2.0 <= x + w):
@@ -531,6 +536,11 @@ def render_vertical_clip(
         else:
             fcx = x + w / 2.0
             fcy = y + h / 2.0
+
+        if facecam_info and facecam_info.get("custom_cam"):
+            # Direct custom cam crop: exactly the region the user defined in Studio Editor
+            parts = [f"[{src_label}] crop={w}:{h}:{x}:{y},scale={cell_w}:{band_h}:force_original_aspect_ratio=increase:{L},crop={cell_w}:{band_h},setsar=1 [{out}]"]
+            return parts, "src", cell_w, band_h
 
         if full_bleed:
             # Full-bleed framing: crop matching aspect_cell centered on the face to fill the cell edge-to-edge
@@ -586,10 +596,26 @@ def render_vertical_clip(
         # Facecam + gameplay: the whole cam (full-bleed or capped zoom) on top, the game below it, hook in the
         # top band and captions in the bottom band so neither covers the cam or the game.
         cam = cams[0] if cams else None
-        rect = cam_region(facecam_info, cam, src_w, src_h)
+        if facecam_info and facecam_info.get("custom_cam"):
+            c = [int(v) for v in facecam_info["custom_cam"]]
+            cx = max(0, min(src_w - 40, c[0]))
+            cy = max(0, min(src_h - 40, c[1]))
+            cw = max(40, min(src_w - cx, c[2]))
+            ch = max(40, min(src_h - cy, c[3]))
+            rect = (cx - cx % 2, cy - cy % 2, cw - cw % 2, ch - ch % 2)
+        else:
+            rect = cam_region(facecam_info, cam, src_w, src_h)
         cam_h = plan_cam_band("split", facecam_info, cam_max_scale)
         game_h = 1920 - TOP - cam_h
-        gx, gy, gw, gh = gameplay_crop_avoiding(src_w, src_h, [rect], 1080.0 / game_h)
+        if facecam_info and facecam_info.get("custom_game"):
+            cg = [int(v) for v in facecam_info["custom_game"]]
+            cg_x = max(0, min(src_w - 40, cg[0]))
+            cg_y = max(0, min(src_h - 40, cg[1]))
+            cg_w = max(40, min(src_w - cg_x, cg[2]))
+            cg_h = max(40, min(src_h - cg_y, cg[3]))
+            gx, gy, gw, gh = (cg_x - cg_x % 2, cg_y - cg_y % 2, cg_w - cg_w % 2, cg_h - cg_h % 2)
+        else:
+            gx, gy, gw, gh = gameplay_crop_avoiding(src_w, src_h, [rect], 1080.0 / game_h)
         tile, kind, tw, th = cam_tile("c0", "c1", rect, 1080, cam_h, 800, "cam", "camt")
         uses = ["[s_bg]", "[s_game]"] + ([] if kind == "ai" else ["[c0]"]) + (["[c1]"] if not full_bleed else [])
         filter_parts.append(
@@ -626,41 +652,58 @@ def render_vertical_clip(
             f"[0:v] crop={crop_w}:{crop_h}:x='{x_expr}':y=0,scale=1080:1920:{L},setsar=1 [v_base]"
         )
     elif active_layout in ("face", "irl"):
-        face_box = facecam_info.get("face_box") if facecam_info else None
-        if face_box:
-            fx, fy, fw, fh = face_box
-            cx = fx + fw // 2
-            cy = fy + fh // 2
+        if facecam_info and facecam_info.get("custom_cam"):
+            c = [int(v) for v in facecam_info["custom_cam"]]
+            crop_x, crop_y, crop_w, crop_h = (c[0] - c[0] % 2, c[1] - c[1] % 2, c[2] - c[2] % 2, c[3] - c[3] % 2)
+            filter_parts.append(
+                f"[0:v] crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale=1080:1920:force_original_aspect_ratio=increase:{L},crop=1080:1920,setsar=1 [v_base]"
+            )
         else:
-            cx, cy = src_w // 2, src_h // 2
+            face_box = facecam_info.get("face_box") if facecam_info else None
+            if face_box:
+                fx, fy, fw, fh = face_box
+                cx = fx + fw // 2
+                cy = fy + fh // 2
+            else:
+                cx, cy = src_w // 2, src_h // 2
 
-        crop_h = src_h
-        crop_w = int(crop_h * 9 / 16)
-        if crop_w > src_w:
-            crop_w = src_w
-            crop_h = int(crop_w * 16 / 9)
-        crop_x = max(0, min(src_w - crop_w, cx - crop_w // 2))
-        crop_y = max(0, min(src_h - crop_h, cy - crop_h // 2))
+            crop_h = src_h
+            crop_w = int(crop_h * 9 / 16)
+            if crop_w > src_w:
+                crop_w = src_w
+                crop_h = int(crop_w * 16 / 9)
+            crop_x = max(0, min(src_w - crop_w, cx - crop_w // 2))
+            crop_y = max(0, min(src_h - crop_h, cy - crop_h // 2))
 
-        filter_parts.append(
-            f"[0:v] crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale=1080:1920:{L},setsar=1 [v_base]"
-        )
+            filter_parts.append(
+                f"[0:v] crop={crop_w}:{crop_h}:{crop_x}:{crop_y},scale=1080:1920:{L},setsar=1 [v_base]"
+            )
     else:
         # 'gameplay' = Framed: the whole picture sits in the middle band (no stretching,
         # no zoom-blur), on top of a blurred copy of itself that fills the screen.
-        fc_cfg = load_config().get("facecam", {})
-        try:
-            aw, ah = [float(x) for x in str(fc_cfg.get("gameplay_aspect", "16:9")).split(":")]
-            g_aspect = max(9 / 16, min(16 / 9, aw / ah))
-        except Exception:
-            g_aspect = 16 / 9
-        fg_h = int(round(1080 / g_aspect / 2) * 2)
-        filter_parts.append(
-            "[0:v] split [main_fg][main_bg]; "
-            f"[main_bg] {BG} [bg_blur]; "
-            f"[main_fg] crop='min(iw,ih*{g_aspect:.4f})':ih,scale=1080:{fg_h}:{L},setsar=1 [fg_game]; "
-            "[bg_blur][fg_game] overlay=(W-w)/2:(H-h)/2 [v_base]"
-        )
+        if facecam_info and facecam_info.get("custom_game"):
+            cg = [int(v) for v in facecam_info["custom_game"]]
+            cg_x, cg_y, cg_w, cg_h = (cg[0] - cg[0] % 2, cg[1] - cg[1] % 2, cg[2] - cg[2] % 2, cg[3] - cg[3] % 2)
+            filter_parts.append(
+                "[0:v] split [main_fg][main_bg]; "
+                f"[main_bg] {BG} [bg_blur]; "
+                f"[main_fg] crop={cg_w}:{cg_h}:{cg_x}:{cg_y},scale=1080:-2:{L},setsar=1 [fg_game]; "
+                "[bg_blur][fg_game] overlay=(W-w)/2:(H-h)/2 [v_base]"
+            )
+        else:
+            fc_cfg = load_config().get("facecam", {})
+            try:
+                aw, ah = [float(x) for x in str(fc_cfg.get("gameplay_aspect", "16:9")).split(":")]
+                g_aspect = max(9 / 16, min(16 / 9, aw / ah))
+            except Exception:
+                g_aspect = 16 / 9
+            fg_h = int(round(1080 / g_aspect / 2) * 2)
+            filter_parts.append(
+                "[0:v] split [main_fg][main_bg]; "
+                f"[main_bg] {BG} [bg_blur]; "
+                f"[main_fg] crop='min(iw,ih*{g_aspect:.4f})':ih,scale=1080:{fg_h}:{L},setsar=1 [fg_game]; "
+                "[bg_blur][fg_game] overlay=(W-w)/2:(H-h)/2 [v_base]"
+            )
 
     # Gentle clean-up: light denoise + light sharpen (never harsh)
     enh = str(load_config().get("polish", {}).get("enhance", "light")).lower()
@@ -703,9 +746,10 @@ def render_vertical_clip(
     for k, ev in enumerate(_read_emoji_events(ass_path)):
         em_idx = n_inputs()
         inputs.extend(["-loop", "1", "-i", ev["path"]])
+        emo_x = int(ev["x"]) if "x" in ev else "(W-w)/2"
         filter_parts.append(
             f"[{em_idx}:v] format=rgba,scale=150:150 [emo{k}]; "
-            f"{curr_v}[emo{k}] overlay=x=(W-w)/2:y={int(ev['y'])}:"
+            f"{curr_v}[emo{k}] overlay=x={emo_x}:y={int(ev['y'])}:"
             f"enable='between(t,{ev['start']:.2f},{ev['end']:.2f})':shortest=1 [emv{k}]"
         )
         curr_v = f"[emv{k}]"

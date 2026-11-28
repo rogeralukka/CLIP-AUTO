@@ -126,7 +126,7 @@ def extract_hook_phrase(words: List[Tuple[float, float, str]], max_words: int = 
     return best if best_score >= 2.0 else ""
 
 
-def wrap_hook(text: str, max_chars: int = 16) -> str:
+def wrap_hook(text: str, max_chars: int = 16, custom_fs: bool = False) -> str:
     """Break the hook into lines that fit a 1080px-wide frame (ASS here does not auto-wrap).
 
     Long hooks also get a smaller font so three lines never cover the video.
@@ -136,18 +136,22 @@ def wrap_hook(text: str, max_chars: int = 16) -> str:
     size = ""
     if len(lines) > 2:
         lines = textwrap.wrap(text.upper().strip(), width=22)[:3]
-        size = r"{\fs56}"
+        if not custom_fs:
+            size = r"{\fs56}"
     return size + r"\N".join(lines)
 
 
-def build_ass_header(preset: Dict[str, Any], hook_margin_v: int = 240) -> str:
+def build_ass_header(preset: Dict[str, Any], hook_margin_v: int = 240, caption_glow: bool = True) -> str:
     """Generate ASS script header with Cap and Hook style definitions."""
+    back_colour = preset.get('back_colour', '&H4000D0FF') if caption_glow else '&H96000000'
+    shadow_depth = preset.get('shadow', 2) if caption_glow else 1
+
     style_line = (
         f"Style: Cap,{preset['font_name']},{preset['font_size']},"
         f"{preset['primary_colour']},{preset['secondary_colour']},"
-        f"{preset['outline_colour']},{preset['back_colour']},"
+        f"{preset['outline_colour']},{back_colour},"
         f"{preset['bold']},{preset['italic']},0,0,100,100,1,0,1,"
-        f"{preset['outline']},{preset['shadow']},{preset['alignment']},"
+        f"{preset['outline']},{shadow_depth},{preset['alignment']},"
         f"{preset['margin_l']},{preset['margin_r']},{preset['margin_v']},1"
     )
 
@@ -182,7 +186,13 @@ def make_ass(
     layout: str = "auto",
     hook_title: Optional[str] = None,
     hook_duration: float = 2.5,
+    hook_x: Optional[int] = None,
+    hook_y: Optional[int] = None,
+    hook_font_size: Optional[int] = None,
     caption_y: Optional[int] = None,
+    caption_x: Optional[int] = None,
+    font_size: Optional[int] = None,
+    caption_glow: bool = True,
     emojis: bool = True,
 ) -> str:
     """Create a word-by-word karaoke ASS subtitle file with optional hook title card.
@@ -205,6 +215,8 @@ def make_ass(
         preset = dict(DEFAULT_PRESET)
     else:
         preset = dict(preset)
+    if font_size is not None and int(font_size) > 0:
+        preset["font_size"] = int(font_size)
 
     # Adjust vertical margin based on layout to avoid overlapping facecam
     if layout in ("split", "duo"):
@@ -245,10 +257,16 @@ def make_ass(
     lines: List[str] = []
 
     # Insert hook title banner if provided
-    final_hook = hook_title or extract_hook_phrase(words)
-    if final_hook:
+    final_hook = hook_title if hook_title is not None else extract_hook_phrase(words)
+    if final_hook and final_hook.strip():
+        pos_tag = ""
+        if hook_y is not None:
+            hx = int(hook_x) if hook_x is not None else 540
+            hy = int(hook_y)
+            pos_tag = r"{\an5\pos(%d,%d)}" % (hx, hy)
+        fs_tag = (r"{\fs%d}" % int(hook_font_size)) if hook_font_size else ""
         lines.append(
-            f"Dialogue: 1,0:00:00.00,{fmt_ts(hook_duration)},Hook,,0,0,0,,{wrap_hook(final_hook)}"
+            f"Dialogue: 1,0:00:00.00,{fmt_ts(hook_duration)},Hook,,0,0,0,,{pos_tag}{fs_tag}{wrap_hook(final_hook.strip(), custom_fs=bool(fs_tag))}"
         )
 
     for g in groups:
@@ -258,29 +276,38 @@ def make_ass(
             for s, e, t in g
         )
         if caption_y is not None:
-            card_text = r"{\an5\pos(540,%d)}" % int(caption_y) + card_text
+            pos_x = int(caption_x) if caption_x is not None else 540
+            card_text = r"{\an5\pos(%d,%d)}" % (pos_x, int(caption_y)) + card_text
         lines.append(f"Dialogue: 0,{fmt_ts(g[0][0])},{fmt_ts(g[-1][1])},Cap,,0,0,0,,{card_text}")
 
-    content = build_ass_header(preset, hook_margin_v=hook_margin_v) + "\n".join(lines) + "\n"
+    content = build_ass_header(preset, hook_margin_v=hook_margin_v, caption_glow=caption_glow) + "\n".join(lines) + "\n"
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, "w", encoding="utf-8-sig") as f:
         f.write(content)
 
-    _write_emoji_plan(output_path, groups if emojis else [], caption_y)
+    _write_emoji_plan(output_path, groups if emojis else [], caption_y, caption_x)
 
     logger.info(f"Generated ASS subtitles with hook ('{final_hook}'): {output_path}")
     return os.path.abspath(output_path)
 
 
-def _write_emoji_plan(ass_path: str, groups, caption_y: Optional[int]) -> None:
+def _write_emoji_plan(ass_path: str, groups, caption_y: Optional[int], caption_x: Optional[int] = None) -> None:
     """Pick emoji for some caption cards and save the plan beside the .ass (always rewritten,
     so an old plan never leaks into a re-render)."""
     from .emoji import plan_emoji_events
     # Emoji sit just above the caption line (caption centre minus ~135 px)
-    anchor = int(caption_y) if caption_y is not None else 1500
+    anchor_y = int(caption_y) if caption_y is not None else 1500
+    anchor_x = int(caption_x) if caption_x is not None else 540
     events = [
-        {"start": s, "end": e, "emoji": emo, "path": path, "y": max(0, anchor - 135 - 75)}
+        {
+            "start": s,
+            "end": e,
+            "emoji": emo,
+            "path": path,
+            "y": max(0, anchor_y - 135 - 75),
+            "x": max(0, min(1080 - 150, anchor_x - 75)),
+        }
         for s, e, emo, path in (plan_emoji_events(groups) if groups else [])
     ]
     side = os.path.splitext(ass_path)[0] + ".emoji.json"

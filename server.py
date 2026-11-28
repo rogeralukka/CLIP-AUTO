@@ -36,7 +36,7 @@ from clipper.judge import ensure_ollama_running, is_ollama_available  # noqa: E4
 from clipper.pipeline import rerender_clip  # noqa: E402
 from clipper.queue import (  # noqa: E402
     add_job, cancel_job, clear_finished_jobs, confirm_render_moments, delete_job,
-    ensure_worker_running, load_jobs, mutate_job, pause_job, resume_job,
+    ensure_worker_running, load_jobs, mutate_job, pause_job, resume_job, extract_media_metadata,
 )
 from clipper.social import (  # noqa: E402
     LOGIN_LINKS, PLATFORM_LINKS, PLATFORMS, list_chrome_profiles, open_in_profile, calculate_next_slot, connect_youtube, connection_state, delete_account,
@@ -206,14 +206,16 @@ class MediaFileResponse(FileResponse):
 
 
 @app.get("/media")
-async def media(path: str):
+async def media(path: str, t: Optional[str] = None):
     """Serve a local clip/audio file to the browser (only from the project's own folders)."""
     full = os.path.abspath(path if os.path.isabs(path) else os.path.join(ROOT, path))
     if not any(full.startswith(d + os.sep) for d in MEDIA_DIRS) or not os.path.isfile(full):
         raise HTTPException(404, "Not found")
     headers = {
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": "no-cache, no-store, must-revalidate" if t else "public, max-age=86400",
+        "Pragma": "no-cache" if t else "",
+        "Expires": "0" if t else "",
     }
     return MediaFileResponse(full, headers=headers)
 
@@ -287,7 +289,7 @@ class NewJobs(BaseModel):
     quality: str = "1080p"
     top: Optional[int] = None
     sensitivity: float = 2.0
-    review: bool = True
+    review: bool = False
     preset: Optional[str] = None
     cpu: bool = False
     layout: str = "auto"
@@ -307,11 +309,18 @@ def jobs():
                 norm = os.path.normpath(os.path.abspath(cp)).lower()
                 assigned_map[norm] = p.get("account_name") or p.get("account_id")
         for j in js:
+            if not j.get("title") or not j.get("thumbnail"):
+                m = extract_media_metadata(j.get("vod_input", ""))
+                if not j.get("title"):
+                    j["title"] = m.get("title") or j.get("vod_input", "")
+                if not j.get("thumbnail"):
+                    j["thumbnail"] = m.get("thumbnail") or ""
             for c in j.get("clips", []):
                 p = c.get("path")
                 if p:
                     norm_p = os.path.normpath(os.path.abspath(p)).lower()
                     c["assigned_account"] = assigned_map.get(norm_p)
+                _enrich_clip_crop(c)
     except Exception:
         pass
     return [j for j in js if not j.get("is_dev_test")]
@@ -407,7 +416,29 @@ def clip_status(job_id: str, idx: int, body: ClipStatus):
 class Rerender(BaseModel):
     layout: Optional[str] = None
     hook_title: Optional[str] = None
+    hook_x: Optional[int] = None
+    hook_y: Optional[int] = None
+    hook_font_size: Optional[int] = None
     preset: Optional[str] = None
+    start_seconds: Optional[float] = None
+    end_seconds: Optional[float] = None
+    captions_enabled: Optional[bool] = True
+    caption_glow: Optional[bool] = True
+    caption_x: Optional[int] = None
+    caption_y: Optional[int] = None
+    font_size: Optional[int] = None
+    custom_cam: Optional[List[int]] = None
+    custom_game: Optional[List[int]] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
+    hashtags: Optional[str] = None
+
+
+class RewriteRequest(BaseModel):
+    transcript: str = ""
+    hook_title: str = ""
+    streamer: Optional[str] = None
+    campaign_id: Optional[str] = None
 
 
 def _do_rerender(job_id: str, idx: int, body: Rerender):
@@ -416,12 +447,60 @@ def _do_rerender(job_id: str, idx: int, body: Rerender):
         clip = job["clips"][idx]
         campaign = job.get("campaign") or None
         try:
-            new_clip = rerender_clip(clip, layout=body.layout, hook_title=body.hook_title,
-                                     preset_name=body.preset or job.get("preset"), campaign=campaign,
-                                     overlay=(campaign or {}).get("overlay"), cpu=job.get("use_cpu", False))
+            def on_progress(f: float):
+                pct = round(max(0.0, min(100.0, f * 100)), 1)
+                def _prog(j):
+                    if idx < len(j.get("clips", [])):
+                        j["clips"][idx]["progress"] = pct
+                        j["clips"][idx]["status_text"] = f"Rendering 9:16 vertical on NVENC GPU ({pct:.0f}%)"
+                mutate_job(job_id, _prog)
+
+            extra_crop = {}
+            if "custom_cam" in getattr(body, "model_fields_set", getattr(body, "__fields_set__", set())):
+                extra_crop["custom_cam"] = body.custom_cam
+            if "custom_game" in getattr(body, "model_fields_set", getattr(body, "__fields_set__", set())):
+                extra_crop["custom_game"] = body.custom_game
+
+            new_clip = rerender_clip(
+                clip,
+                layout=body.layout,
+                hook_title=body.hook_title,
+                hook_x=body.hook_x,
+                hook_y=body.hook_y,
+                hook_font_size=body.hook_font_size,
+                preset_name=body.preset or job.get("preset"),
+                campaign=campaign,
+                overlay=(campaign or {}).get("overlay"),
+                cpu=job.get("use_cpu", False),
+                start_seconds=body.start_seconds,
+                end_seconds=body.end_seconds,
+                captions_enabled=body.captions_enabled if body.captions_enabled is not None else True,
+                caption_glow=body.caption_glow if body.caption_glow is not None else True,
+                caption_x=body.caption_x,
+                caption_y=body.caption_y,
+                font_size=body.font_size,
+                source_video=job.get("video_path"),
+                progress_cb=on_progress,
+                **extra_crop
+            )
+            if body.title or body.description or body.hashtags:
+                new_clip.setdefault("platforms", {})
+                if body.title:
+                    new_clip["platforms"]["youtube_title"] = body.title
+                    new_clip["suggested_title"] = body.title
+                if body.description:
+                    new_clip["platforms"]["youtube_description"] = body.description
+                    new_clip["suggested_description"] = body.description
+                if body.hashtags:
+                    new_clip["platforms"]["hashtags"] = body.hashtags
+                    new_clip["suggested_hashtags"] = body.hashtags
             new_clip["status"] = clip.get("status", "PENDING")
+            new_clip["rendered_at"] = time.time()
+            new_clip["progress"] = 100.0
+            new_clip["status_text"] = "Render complete"
             new_clip.pop("busy", None)
         except Exception as e:
+            logger.error(f"Rerender failed: {e}", exc_info=True)
             new_clip = dict(clip, busy=False, error=str(e))
 
         def _set(j):
@@ -437,10 +516,170 @@ def clip_rerender(job_id: str, idx: int, body: Rerender, bg: BackgroundTasks):
 
     def _busy(j):
         j["clips"][idx]["busy"] = True
+        j["clips"][idx]["progress"] = 0.0
+        j["clips"][idx]["status_text"] = "Initializing NVENC GPU render..."
         j["clips"][idx].pop("error", None)
     mutate_job(job_id, _busy)
     bg.add_task(_do_rerender, job_id, idx, body)
     return {"ok": True}
+
+
+@app.post("/api/live/clips/{filename}/rerender")
+def live_clip_rerender(filename: str, body: Rerender, bg: BackgroundTasks):
+    clean_fn = os.path.basename(filename)
+    base = os.path.splitext(clean_fn)[0]
+    matched = glob.glob(os.path.join(ROOT, "clips", "live", "*", f"{base}_metadata.json"))
+    if not matched:
+        matched = glob.glob(os.path.join(ROOT, "clips", "live", "*", f"{clean_fn}"))
+    if not matched:
+        raise HTTPException(404, "Live clip not found")
+
+    meta_file = matched[0]
+    if not meta_file.endswith(".json"):
+        meta_file = os.path.splitext(meta_file)[0] + "_metadata.json"
+
+    with open(meta_file, "r", encoding="utf-8") as f:
+        c_data = json.load(f)
+
+    # Immediately mark busy in meta file and live cache so polling in frontend waits
+    c_data["busy"] = True
+    c_data["progress"] = 0.0
+    c_data["status_text"] = "Initializing NVENC GPU render..."
+    c_data.pop("error", None)
+    with open(meta_file, "w", encoding="utf-8") as fp:
+        json.dump(c_data, fp, indent=2, default=str)
+
+    with _live_clips_cache_lock:
+        global _live_clips_cache, _live_clips_cache_time
+        for c in _live_clips_cache:
+            if c.get("filename") == clean_fn or os.path.basename(c.get("path", "")) == clean_fn:
+                c["busy"] = True
+                c["progress"] = 0.0
+                c["status_text"] = "Initializing NVENC GPU render..."
+                c.pop("error", None)
+                break
+        _live_clips_cache_time = 0.0
+
+    def _do_live_rerender():
+        with _rerender_lock:
+            try:
+                def on_progress(p: float):
+                    pct = round(max(0.0, min(100.0, p * 100)), 1)
+                    with _live_clips_cache_lock:
+                        global _live_clips_cache, _live_clips_cache_time
+                        for c in _live_clips_cache:
+                            if c.get("filename") == clean_fn or os.path.basename(c.get("path", "")) == clean_fn:
+                                c["busy"] = True
+                                c["progress"] = pct
+                                c["status_text"] = f"Rendering 9:16 vertical on NVENC GPU ({pct:.0f}%)"
+                                break
+                        _live_clips_cache_time = time.time()
+
+                extra_crop = {}
+                if "custom_cam" in getattr(body, "model_fields_set", getattr(body, "__fields_set__", set())):
+                    extra_crop["custom_cam"] = body.custom_cam
+                if "custom_game" in getattr(body, "model_fields_set", getattr(body, "__fields_set__", set())):
+                    extra_crop["custom_game"] = body.custom_game
+
+                new_clip = rerender_clip(
+                    c_data,
+                    layout=body.layout,
+                    hook_title=body.hook_title,
+                    hook_x=body.hook_x,
+                    hook_y=body.hook_y,
+                    hook_font_size=body.hook_font_size,
+                    preset_name=body.preset,
+                    campaign=None,
+                    cpu=False,
+                    start_seconds=body.start_seconds,
+                    end_seconds=body.end_seconds,
+                    captions_enabled=body.captions_enabled if body.captions_enabled is not None else True,
+                    caption_glow=body.caption_glow if body.caption_glow is not None else True,
+                    caption_x=body.caption_x,
+                    caption_y=body.caption_y,
+                    font_size=body.font_size,
+                    progress_cb=on_progress,
+                    **extra_crop
+                )
+                if body.title or body.description or body.hashtags:
+                    new_clip.setdefault("platforms", {})
+                    if body.title:
+                        new_clip["platforms"]["youtube_title"] = body.title
+                        new_clip["suggested_title"] = body.title
+                    if body.description:
+                        new_clip["platforms"]["youtube_description"] = body.description
+                        new_clip["suggested_description"] = body.description
+                    if body.hashtags:
+                        new_clip["platforms"]["hashtags"] = body.hashtags
+                        new_clip["suggested_hashtags"] = body.hashtags
+                new_clip["busy"] = False
+                new_clip["progress"] = 100.0
+                new_clip["status_text"] = "Render complete"
+                new_clip["rendered_at"] = time.time()
+                with open(meta_file, "w", encoding="utf-8") as fp:
+                    json.dump(new_clip, fp, indent=2, default=str)
+                with _live_clips_cache_lock:
+                    for i, c in enumerate(_live_clips_cache):
+                        if c.get("filename") == clean_fn or os.path.basename(c.get("path", "")) == clean_fn:
+                            _live_clips_cache[i] = new_clip
+                            break
+                    _live_clips_cache_time = 0.0
+            except Exception as e:
+                logger.error(f"Live clip rerender failed: {e}", exc_info=True)
+                c_data["busy"] = False
+                c_data["error"] = str(e)
+                try:
+                    with open(meta_file, "w", encoding="utf-8") as fp:
+                        json.dump(c_data, fp, indent=2, default=str)
+                except Exception:
+                    pass
+                with _live_clips_cache_lock:
+                    for c in _live_clips_cache:
+                        if c.get("filename") == clean_fn:
+                            c["busy"] = False
+                            c["error"] = str(e)
+                            break
+                    _live_clips_cache_time = 0.0
+
+    bg.add_task(_do_live_rerender)
+    return {"ok": True}
+
+
+@app.post("/api/clips/ai-rewrite")
+def ai_rewrite(req: RewriteRequest):
+    """Generate viral platform title, description, and hashtags using LLM cascade or fallback."""
+    from clipper.llm_cascade import call_llm_cascade
+    prompt = f"""You are an elite short-form video viral editor (YouTube Shorts, TikTok, Reels).
+Generate high-converting post metadata for this clip:
+Transcript: "{req.transcript[:600]}"
+Hook: "{req.hook_title}"
+
+Output ONLY valid JSON with keys:
+"title": punchy engaging title under 55 characters, no quotes
+"description": 1-2 sentence compelling curiosity-driven description
+"hashtags": 4-6 viral hashtags starting with # separated by spaces (e.g. #shorts #gaming #viral)
+"""
+    raw = call_llm_cascade(prompt, preferred_model="groq")
+    if raw:
+        try:
+            import json, re
+            m = re.search(r"\{.*\}", raw, re.DOTALL)
+            if m:
+                d = json.loads(m.group(0))
+                return {
+                    "title": d.get("title", req.hook_title or "Viral Moment"),
+                    "description": d.get("description", ""),
+                    "hashtags": d.get("hashtags", "#shorts #gaming #viral")
+                }
+        except Exception:
+            pass
+    from clipper.qc import generate_platform_metadata
+    m = generate_platform_metadata(hook_title=req.hook_title, transcript=req.transcript)
+    return {
+        "title": (m.get("youtube_title", "") or req.hook_title or "Viral Moment").replace(" #Shorts", ""),
+        "description": m.get("youtube_description", ""),
+        "hashtags": m.get("hashtags", "#shorts #gaming #viral")
+    }
 
 
 @app.post("/api/jobs/{job_id}/export")
@@ -548,6 +787,56 @@ def _get_clip_creation_time(meta_path: str, meta_data: Optional[Dict[str, Any]] 
         return os.path.getmtime(meta_path)
 
 
+def _enrich_clip_crop(c: Dict[str, Any]) -> None:
+    """Ensure clip has exact frame_size, default crop_game, and default crop_cam matching ffmpeg."""
+    try:
+        fcam = c.get("facecam") or {}
+        frame_size = fcam.get("frame_size") or (1280, 720)
+        src_w, src_h = int(frame_size[0]), int(frame_size[1])
+        c["frame_w"] = src_w
+        c["frame_h"] = src_h
+
+        # 1. Facecam box
+        if c.get("custom_cam"):
+            c["crop_cam"] = c["custom_cam"]
+        elif fcam.get("cams") and fcam["cams"][0].get("rect"):
+            c["crop_cam"] = list(fcam["cams"][0]["rect"])
+        elif fcam.get("padded_box"):
+            c["crop_cam"] = list(fcam["padded_box"])
+        elif fcam.get("face_box"):
+            fb = fcam["face_box"]
+            c["crop_cam"] = [max(0, fb[0] - 40), max(0, fb[1] - 40), fb[2] + 80, fb[3] + 80]
+        else:
+            c["crop_cam"] = [int(src_w * 0.04), int(src_h * 0.05), int(src_w * 0.25), int(src_h * 0.25)]
+
+        # 2. Gameplay crop
+        if c.get("custom_game"):
+            c["crop_game"] = c["custom_game"]
+        else:
+            from clipper.cutter import plan_cam_band, _cam_max_scale
+            from clipper.facecam import gameplay_crop_avoiding, cam_region
+            cams = list(fcam.get("cams") or [])
+            cam = cams[0] if cams else None
+            rect = cam_region(fcam, cam, src_w, src_h)
+            TOP = 140
+            cam_max_scale = _cam_max_scale()
+            cam_h = plan_cam_band("split", fcam, cam_max_scale)
+            game_h = 1920 - TOP - cam_h
+            aspect = 1080.0 / max(1, game_h)
+            gx, gy, gw, gh = gameplay_crop_avoiding(src_w, src_h, [rect], aspect)
+            c["crop_game"] = [gx, gy, gw, gh]
+    except Exception:
+        try:
+            sw = c.get("frame_w") or 1280
+            sh = c.get("frame_h") or 720
+            gw = int(sh * 0.7606)
+            gx = (sw - gw) // 2
+            c["crop_game"] = [gx, 0, gw, sh]
+            c["crop_cam"] = [int(sw * 0.04), int(sh * 0.05), int(sw * 0.25), int(sh * 0.25)]
+        except Exception:
+            pass
+
+
 @app.get("/api/live")
 def live_status():
     sessions = []
@@ -571,6 +860,13 @@ def live_status():
     global _live_clips_cache, _live_clips_cache_time
     now = time.time()
     with _live_clips_cache_lock:
+        busy_map = {
+            (c.get("filename") or os.path.basename(c.get("path", ""))): (
+                c.get("busy"), c.get("progress"), c.get("status_text")
+            )
+            for c in (_live_clips_cache or [])
+            if c.get("busy")
+        }
         if now - _live_clips_cache_time < 3.0 and _live_clips_cache:
             clips = _live_clips_cache
         else:
@@ -581,6 +877,14 @@ def live_status():
                 try:
                     with open(meta, "r", encoding="utf-8") as f:
                         c_data = json.load(f)
+                        fn = c_data.get("filename") or os.path.basename(meta)
+                        if fn in busy_map:
+                            b_busy, b_prog, b_stat = busy_map[fn]
+                            c_data["busy"] = b_busy
+                            if b_prog is not None:
+                                c_data["progress"] = b_prog
+                            if b_stat:
+                                c_data["status_text"] = b_stat
                         c_time = float(c_data.get("created_at") or _get_clip_creation_time(meta, c_data))
                         c_data["created_at"] = c_time
                         dt = datetime.datetime.fromtimestamp(c_time)
@@ -607,6 +911,7 @@ def live_status():
                             c_data["streamer_name"] = "stream"
                             c_data["streamer_platform"] = "live"
 
+                        _enrich_clip_crop(c_data)
                         loaded_clips.append(c_data)
                 except Exception:
                     pass

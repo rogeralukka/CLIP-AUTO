@@ -721,18 +721,103 @@ def run_pipeline(
     )
 
 
-def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title: Optional[str] = None,
-                  preset_name: Optional[str] = None, campaign: Optional[Dict[str, Any]] = None,
-                  overlay: Optional[dict] = None, cpu: bool = False) -> Dict[str, Any]:
-    """Re-render ONE finished clip with a new layout / hook title / caption preset.
+def _find_source_media(clip: Dict[str, Any]) -> Optional[str]:
+    """Find the best high-res source video or stream buffer to cut new sections from."""
+    for k in ("video_path", "source_video", "buffer_file"):
+        p = clip.get(k)
+        if p and os.path.isfile(p):
+            return os.path.abspath(p)
 
-    Rebuilds the .ass file too, so caption position follows the new layout and an edited
-    hook title actually shows up (re-using the old .ass kept the old margins and hook).
-    """
+    fn = os.path.basename(clip.get("filename") or clip.get("path") or "").lower()
+    streamer = (clip.get("streamer_name") or "").lower()
+
+    # Match specific live stream buffer
+    lb = os.path.join("downloads", "live_buffer")
+    if os.path.isdir(lb):
+        for entry in os.listdir(lb):
+            buf_dir = os.path.join(lb, entry)
+            if not os.path.isdir(buf_dir):
+                continue
+            ts = os.path.join(buf_dir, "live_stream.ts")
+            if not (os.path.isfile(ts) and os.path.getsize(ts) > 1024 * 1024):
+                continue
+            e_lower = entry.lower()
+            # If streamer name or identifier in filename matches buffer directory
+            if streamer and streamer in e_lower:
+                return os.path.abspath(ts)
+            tokens = fn.replace("-", "_").split("_")
+            for tok in tokens:
+                if len(tok) >= 4 and tok in e_lower:
+                    return os.path.abspath(ts)
+
+        # Fallback to any active live_stream.ts
+        for root, dirs, files in os.walk(lb):
+            if "live_stream.ts" in files:
+                p = os.path.join(root, "live_stream.ts")
+                if os.path.isfile(p) and os.path.getsize(p) > 1024 * 1024:
+                    return os.path.abspath(p)
+
+    vod_id = clip.get("vod_id")
+    if vod_id:
+        vdir = os.path.join("downloads", vod_id)
+        if os.path.isdir(vdir):
+            for f in os.listdir(vdir):
+                if f.endswith((".mp4", ".mkv", ".ts", ".webm")) and not f.startswith("audio"):
+                    p = os.path.join(vdir, f)
+                    if os.path.isfile(p):
+                        return os.path.abspath(p)
+            sdir = os.path.join(vdir, "sections")
+            if os.path.isdir(sdir):
+                for f in sorted(os.listdir(sdir), reverse=True):
+                    if f.endswith(".mp4"):
+                        p = os.path.join(sdir, f)
+                        if os.path.isfile(p):
+                            return os.path.abspath(p)
+    return None
+
+
+_UNSET = object()
+
+def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title: Optional[str] = None,
+                  hook_x: Optional[int] = None, hook_y: Optional[int] = None,
+                  hook_font_size: Optional[int] = None,
+                  preset_name: Optional[str] = None, campaign: Optional[Dict[str, Any]] = None,
+                  overlay: Optional[dict] = None, cpu: bool = False,
+                  start_seconds: Optional[float] = None, end_seconds: Optional[float] = None,
+                  captions_enabled: bool = True, caption_glow: bool = True, caption_x: Optional[int] = None, caption_y: Optional[int] = None,
+                  font_size: Optional[int] = None, custom_cam: Any = _UNSET,
+                  custom_game: Any = _UNSET, source_video: Optional[str] = None,
+                  progress_cb: Optional[Callable[[float], None]] = None) -> Dict[str, Any]:
+    """Re-render ONE finished clip with customized layout, bounding crop zones, timeline trims, and captions."""
     clip_dir = os.path.dirname(clip["path"])
     idx = int(clip.get("index", 1))
     rough = clip.get("rough_path") or os.path.join(clip_dir, f"rough_{idx:02d}.mp4")
     ass = clip.get("ass_path") or os.path.join(clip_dir, f"cap_{idx:02d}.ass")
+
+    cur_start = float(clip.get("start_seconds", 0.0))
+    cur_end = float(clip.get("end_seconds", cur_start + float(clip.get("duration", 30.0))))
+    new_start = round(float(start_seconds), 2) if start_seconds is not None else cur_start
+    new_end = round(float(end_seconds), 2) if end_seconds is not None else cur_end
+    if new_end <= new_start:
+        new_end = new_start + 15.0
+    new_duration = round(new_end - new_start, 2)
+
+    # If timeline range adjusted, re-cut rough clip from parent video or trim rough
+    time_changed = abs(new_start - cur_start) > 0.05 or abs(new_end - cur_end) > 0.05
+    if time_changed:
+        parent_media = source_video or _find_source_media(clip)
+        if parent_media and os.path.isfile(parent_media):
+            cut_rough_clip(parent_media, new_start, new_end, rough, use_cpu=cpu)
+        elif os.path.isfile(rough):
+            # Inward trimming fallback
+            dur_rough = video_duration(rough)
+            if new_start >= cur_start and (new_start - cur_start + new_duration) <= dur_rough + 0.5:
+                offset_s = max(0.0, new_start - cur_start)
+                temp_rough = os.path.join(clip_dir, f"temp_rough_{idx:02d}.mp4")
+                cut_rough_clip(rough, offset_s, offset_s + new_duration, temp_rough, use_cpu=cpu)
+                if os.path.isfile(temp_rough):
+                    os.replace(temp_rough, rough)
+
     if not os.path.isfile(rough):
         raise FileNotFoundError(f"Rough clip not found: {rough}")
 
@@ -744,32 +829,86 @@ def rerender_clip(clip: Dict[str, Any], layout: Optional[str] = None, hook_title
     tpath = os.path.join("downloads", vod_id, "transcript.json") if vod_id else None
     if tpath and os.path.isfile(tpath):
         with open(tpath, "r", encoding="utf-8") as f:
-            words = slice_transcript(json.load(f), float(clip["start_seconds"]), float(clip["end_seconds"]))
+            words = slice_transcript(json.load(f), new_start, new_end)
     if not words:
         words = transcribe_clip(rough, use_cpu=cpu, cache_dir=clip_dir)
 
-    facecam_info = clip.get("facecam")
-    if new_layout in ("auto", "split", "duo", "face", "irl") and not (facecam_info and "cams" in facecam_info):
+    facecam_info = dict(clip.get("facecam") or {})
+    if custom_cam is not _UNSET:
+        if custom_cam is not None:
+            facecam_info["custom_cam"] = custom_cam
+            facecam_info["found"] = True
+            facecam_info["cams"] = [{"rect": list(custom_cam)}]
+        else:
+            facecam_info["custom_cam"] = None
+            facecam_info["cams"] = []
+            facecam_info["found"] = False
+            if new_layout == "split":
+                new_layout = "gameplay"
+
+    if custom_game is not _UNSET:
+        if custom_game is not None:
+            facecam_info["custom_game"] = custom_game
+        else:
+            facecam_info["custom_game"] = None
+
+    if new_layout in ("auto", "split", "duo", "face", "irl") and not (facecam_info and "cams" in facecam_info) and custom_cam is not _UNSET and custom_cam is not None:
         facecam_info = detect_facecam(rough)
-    # A layout button is the user's explicit choice; only "Split" on a two-cam stream
-    # becomes the two-cam layout (a single split would cut one streamer out).
+        if custom_cam is not None and custom_cam is not _UNSET:
+            facecam_info["custom_cam"] = custom_cam
+        if custom_game is not None and custom_game is not _UNSET:
+            facecam_info["custom_game"] = custom_game
+
     new_layout, layout_note = resolve_layout(new_layout, facecam_info, explicit=(layout is not None))
 
-    preset = load_preset(preset_name or clip.get("preset") or "classic_yellow")
-    make_ass(words, ass, preset=preset, layout=new_layout, hook_title=new_hook or None,
-             caption_y=caption_anchor_y(new_layout, facecam_info))
-    render_vertical_clip(rough, ass, clip["path"], overlay=overlay, use_cpu=cpu,
-                         layout=new_layout, facecam_info=facecam_info)
+    ass_to_use = None
+    if captions_enabled or (new_hook and new_hook.strip()):
+        preset = load_preset(preset_name or clip.get("preset") or "classic_yellow")
+        c_y = caption_y if caption_y is not None else caption_anchor_y(new_layout, facecam_info)
+        make_ass(words if captions_enabled else [], ass, preset=preset, layout=new_layout,
+                 hook_title=new_hook or None,
+                 hook_x=hook_x, hook_y=hook_y, hook_font_size=hook_font_size,
+                 caption_y=c_y, caption_x=caption_x, font_size=font_size, caption_glow=caption_glow)
+        ass_to_use = ass
+
+    render_vertical_clip(rough, ass_to_use, clip["path"], overlay=overlay, use_cpu=cpu,
+                         layout=new_layout, facecam_info=facecam_info, progress_cb=progress_cb)
 
     clip = dict(clip)
+    clip["start_seconds"] = new_start
+    clip["end_seconds"] = new_end
+    clip["duration"] = new_duration
     clip["layout"] = new_layout
     clip["layout_note"] = layout_note
     clip["hook_title"] = new_hook
     clip["facecam"] = facecam_info
-    clip["qc"] = perform_qc_check(clip["path"], duration=clip.get("duration", 30.0), campaign=campaign,
+    clip["captions_enabled"] = captions_enabled
+    clip["caption_glow"] = caption_glow
+    clip["rendered_at"] = time.time()
+    clip["busy"] = False
+    if custom_cam is not _UNSET:
+        clip["custom_cam"] = custom_cam
+    if custom_game is not _UNSET:
+        clip["custom_game"] = custom_game
+    if caption_x is not None or caption_y is not None or font_size is not None:
+        clip["caption_pos"] = {"x": caption_x, "y": caption_y, "size": font_size}
+    if hook_x is not None or hook_y is not None or hook_font_size is not None:
+        clip["hook_pos"] = {"x": hook_x, "y": hook_y, "size": hook_font_size}
+    if preset_name:
+        clip["preset"] = preset_name
+    clip["qc"] = perform_qc_check(clip["path"], duration=new_duration, campaign=campaign,
                                   facecam_info=facecam_info, word_count=len(words), layout=new_layout,
                                   source_height=video_height(rough))
     clip["platforms"] = generate_platform_metadata(hook_title=new_hook or "",
                                                    transcript=clip.get("transcript", ""), campaign=campaign)
     clip["rendered_at"] = time.time()
+
+    # Save metadata JSON file alongside the clip
+    meta_path = os.path.splitext(clip["path"])[0] + "_metadata.json"
+    try:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(clip, f, indent=2, default=str)
+    except Exception:
+        pass
+
     return clip
