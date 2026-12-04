@@ -1054,10 +1054,14 @@ def _enrich_clip_crop(c: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -
             from clipper.facecam import gameplay_crop_avoiding, cam_region
             cams = list(fcam.get("cams") or [])
             cam = cams[0] if cams else None
-            rect = cam_region(fcam, cam, src_w, src_h)
+            rect = tuple(int(v) for v in c["custom_cam"]) if c.get("custom_cam") else cam_region(fcam, cam, src_w, src_h)
             TOP = TOP_BAND  # must match the renderer, or the box shown != what gets rendered
             cam_max_scale = _cam_max_scale()
-            cam_h = plan_cam_band("split", fcam, cam_max_scale)
+            info2 = dict(fcam)
+            info2.setdefault("frame_size", (src_w, src_h))
+            if c.get("custom_cam"):
+                info2["custom_cam"] = c["custom_cam"]
+            cam_h = plan_cam_band("split", info2, cam_max_scale)
             game_h = 1920 - TOP - cam_h
             aspect = 1080.0 / max(1, game_h)
             gx, gy, gw, gh = gameplay_crop_avoiding(src_w, src_h, [rect], aspect)

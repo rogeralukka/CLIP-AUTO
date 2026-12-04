@@ -1184,13 +1184,18 @@ function openStudioEditor(clip) {
   const topBand = Number(clip.top_band) || 192;
   const gameBandH = 1920 - topBand - camBandH;
   const targetGameAspect = 1080 / gameBandH; // ~0.915254
-  const targetCamAspect = 1080 / camBandH; // ~1.6875
 
   const defGameW = Math.round(frameH * targetGameAspect);
   const defGameX = Math.max(0, Math.round((frameW - defGameW) / 2));
   const defGame = clip.crop_game ? [...clip.crop_game] : (clip.custom_game ? [...clip.custom_game] : [defGameX, 0, defGameW, frameH]);
 
-  const defCam = clip.crop_cam ? [...clip.crop_cam] : (clip.custom_cam ? [...clip.custom_cam] : ((clip.facecam && clip.facecam.cams && clip.facecam.cams[0] && clip.facecam.cams[0].rect) ? [...clip.facecam.cams[0].rect] : (clip.facecam && clip.facecam.padded_box ? [...clip.facecam.padded_box] : [Math.round(frameW * 0.04), Math.round(frameH * 0.05), Math.round(Math.round(frameH * 0.32) * targetCamAspect), Math.round(frameH * 0.32)])));
+  // the cam the detector found (what "Auto" goes back to); a drawn box is separate (custom_cam)
+  const fcDet = clip.facecam || {};
+  const defCam = (fcDet.cams && fcDet.cams[0] && fcDet.cams[0].rect) ? [...fcDet.cams[0].rect]
+    : (fcDet.padded_box ? [...fcDet.padded_box]
+    : (clip.crop_cam ? [...clip.crop_cam]
+    : (clip.custom_cam ? [...clip.custom_cam]
+    : [Math.round(frameW * 0.04), Math.round(frameH * 0.05), Math.round(frameH * 0.32 * 4 / 3), Math.round(frameH * 0.32)])));
 
   // Only pre-fill a cam box when a cam was really found (or drawn before). A guessed box on a
   // clip with no cam used to be sent back as a "real" cam and could turn Framed/IRL clips
@@ -1242,6 +1247,13 @@ function openStudioEditor(clip) {
     camH: camBandH,
     gameH: gameBandH,
     topBand,
+    // cam section height for a cam box of w x h: same rule as cutter.cam_band_for_box
+    camBandFor: (w, h) => {
+      if (!(w > 0 && h > 0)) return 640;
+      let band = Math.round(1080 * h / w);
+      band -= band % 2;
+      return Math.max(360, Math.min(800, band));
+    },
     defCam,
     defGame,
     facecamBox: initialFacecam,
@@ -1272,18 +1284,8 @@ function openStudioEditor(clip) {
       E.gameplayBox = [Math.max(0, Math.min(E.frameW - correctW, gx)), gy, correctW, gh];
     }
   }
-  if (E.facecamBox && Array.isArray(E.facecamBox) && E.layout === "split") {
-    // reshape to the cam section's shape, keeping the box centred on the cam
-    const [cx, cy, cw, ch] = E.facecamBox;
-    const curAspect = cw / Math.max(1, ch);
-    if (Math.abs(curAspect - targetCamAspect) > 0.04) {
-      let nw = Math.round(ch * targetCamAspect), nh = ch;
-      if (nw > E.frameW) { nw = E.frameW; nh = Math.round(nw / targetCamAspect); }
-      const nx = Math.max(0, Math.min(E.frameW - nw, Math.round(cx + cw / 2 - nw / 2)));
-      const ny = Math.max(0, Math.min(E.frameH - nh, Math.round(cy + ch / 2 - nh / 2)));
-      E.facecamBox = [nx, ny, nw, nh];
-    }
-  }
+  // The cam box keeps whatever shape it has: the cam section of the video follows the box
+  // (see camBandFor), so nothing needs forcing here.
   E.abort = new AbortController();   // removes every window listener when the editor closes
   window._studioEditor = E;
 
@@ -1542,13 +1544,7 @@ function openStudioEditor(clip) {
           </div>
           <button class="btn sm pri" id="btn-preview-range" style="display:none" title="Load the footage of the new start/end so you can see it before re-making">▶ Preview new range</button>
           <span class="tl-sp"></span>
-          <div class="row tl-grp">
-            <button class="btn sm ghost ext-btn" id="btn-min-back-1m" title="Start 1 minute earlier">−1 min</button>
-            <button class="btn sm ghost ext-btn" id="btn-min-back-10s" title="Start 10 seconds earlier">−10s</button>
-            <button class="btn sm ghost ext-btn" id="btn-min-fwd-10s" title="End 10 seconds later">+10s</button>
-            <button class="btn sm ghost ext-btn" id="btn-min-fwd-1m" title="End 1 minute later">+1 min</button>
-            <button class="btn sm ghost" id="btn-reset-range" title="Back to the original start and end">↺</button>
-          </div>
+          <button class="btn sm ghost" id="btn-reset-range" title="Back to the original clip and a 5 min window each side">↺ Reset</button>
         </div>
 
         <div class="filmstrip-bar-wrap" id="filmstrip-bar-wrap">
@@ -1564,9 +1560,15 @@ function openStudioEditor(clip) {
           </div>
         </div>
         <div class="row tl-foot">
-          <span class="small muted mono" id="ed-span-info"></span>
+          <div class="row" style="gap:8px;align-items:center;flex-wrap:nowrap">
+            <button class="btn sm ext-btn" id="btn-grow-left" title="Show 1 more minute before the clip">+1 min</button>
+            <span class="small muted mono" id="ed-span-info"></span>
+          </div>
           <span class="small muted" id="ed-filmstrip-note" style="display:none"></span>
-          <span class="small muted mono" id="ed-active-range-txt"></span>
+          <div class="row" style="gap:8px;align-items:center;flex-wrap:nowrap">
+            <span class="small muted mono" id="ed-active-range-txt"></span>
+            <button class="btn sm ext-btn" id="btn-grow-right" title="Show 1 more minute after the clip">+1 min</button>
+          </div>
         </div>
       </div>
     </div>
@@ -2323,6 +2325,10 @@ function initCropZonesEditor(E, modal) {
 
   const renderBoxes = () => {
     updateWrapMetrics();
+    if (E.layout === "split" && E.showFacecam && E.facecamBox) {
+      E.camH = E.camBandFor(E.facecamBox[2], E.facecamBox[3]);
+      E.gameH = 1920 - (E.topBand || 192) - E.camH;
+    }
     const sx = wrapW / E.frameW;
     const sy = wrapH / E.frameH;
 
@@ -2393,8 +2399,8 @@ function initCropZonesEditor(E, modal) {
     const camH = E.camH || 640;
     const targetAspect = 1080 / camH;
     if (E.defCam && Array.isArray(E.defCam)) {
-      const [x, y, w, h] = E.defCam;
-      return boxAround(x + w / 2, y + h / 2, targetAspect, h);
+      // the detected cam exactly as found: the cam section takes its shape
+      return [...E.defCam];
     }
     if (E.clip && E.clip.crop_cam) return [...E.clip.crop_cam];
     if (E.clip && E.clip.custom_cam) return [...E.clip.custom_cam];
@@ -2551,12 +2557,32 @@ function initCropZonesEditor(E, modal) {
         let [x, y, w, h] = origBox;
         const isGame = (boxKey === "gameplayBox");
         const camH = E.camH || 640;
-        const gameH = 1920 - 100 - camH;
+        const gameH = 1920 - (E.topBand || 192) - camH;
         let targetAspect = isGame ? (1080 / gameH) : (1080 / camH);
         if (isGame && (E.layout === "framed" || E.layout === "gameplay")) {
           targetAspect = 16 / 9; // Framed 16:9 gameplay aspect ratio
         } else if (!isGame && (E.layout === "face" || E.layout === "irl")) {
           targetAspect = 9 / 16; // Full portrait 9:16 aspect ratio
+        }
+        // Cam box in Cam + game: any shape (the cam section follows it). Hold Shift to keep its shape.
+        const freeShape = !isGame && E.layout === "split";
+        if (freeShape) {
+          const MIN = 40;
+          const right = origBox[0] + origBox[2], bot = origBox[1] + origBox[3];
+          let nx = origBox[0], ny = origBox[1], nw = origBox[2], nh = origBox[3];
+          if (hdlType.includes("e")) nw = Math.max(MIN, Math.min(E.frameW - nx, origBox[2] + dx));
+          if (hdlType.includes("w")) { nx = Math.max(0, Math.min(right - MIN, origBox[0] + dx)); nw = right - nx; }
+          if (hdlType.includes("s")) nh = Math.max(MIN, Math.min(E.frameH - ny, origBox[3] + dy));
+          if (hdlType.includes("n")) { ny = Math.max(0, Math.min(bot - MIN, origBox[1] + dy)); nh = bot - ny; }
+          if (e.shiftKey) {
+            const ar = origBox[2] / Math.max(1, origBox[3]);
+            if (Math.abs(nw - origBox[2]) >= Math.abs(nh - origBox[3]) * ar) nh = nw / ar; else nw = nh * ar;
+            if (hdlType.includes("w")) nx = right - nw;
+            if (hdlType.includes("n")) ny = bot - nh;
+          }
+          E[boxKey] = [Math.round(nx), Math.round(ny), Math.round(nw), Math.round(nh)];
+          renderBoxes();
+          return;
         }
 
         if (hdlType === "se") {
@@ -2610,8 +2636,19 @@ function initCropZonesEditor(E, modal) {
     };
 
     const stopInteractions = (e) => {
+      const wasCamResize = activeResize && boxKey === "facecamBox" && E.layout === "split";
       activeDrag = false;
       activeResize = false;
+      if (wasCamResize && E.showGameplay && E.gameplayBox) {
+        const ar = 1080 / Math.max(1, 1920 - (E.topBand || 192) - (E.camH || 640));
+        const [gx, gy, gw, gh] = E.gameplayBox;
+        let nh = gh, nw = Math.round(nh * ar);
+        if (nw > E.frameW) { nw = E.frameW; nh = Math.round(nw / ar); }
+        const nx = Math.max(0, Math.min(E.frameW - nw, Math.round(gx + gw / 2 - nw / 2)));
+        const ny = Math.max(0, Math.min(E.frameH - nh, Math.round(gy + gh / 2 - nh / 2)));
+        E.gameplayBox = [nx, ny, nw, nh];
+        renderBoxes();
+      }
       if (cropSnapV) cropSnapV.style.display = "none";
       if (cropSnapH) cropSnapH.style.display = "none";
       try { boxEl.releasePointerCapture(e.pointerId); } catch(err){}
@@ -2677,19 +2714,29 @@ function initTimelineTrimScrubber(E, modal) {
   const clipStart = Number(E.clip.start_seconds) || E.start;
   const clipEnd = Number(E.clip.end_seconds) || E.end;
   const srcEnd = Number(E.clip.source_duration) > 0 ? Number(E.clip.source_duration) : Infinity;
-  // How far the clip may grow: up to 10 min each way, inside what was recorded/downloaded.
-  // Narrowed to the clip itself once the server says the rest of the stream isn't available.
-  const lim = { min: Math.max(0, clipStart - 600), max: Math.min(clipEnd + 600, srcEnd) };
-  if (!isFinite(lim.max)) lim.max = clipEnd + 600;
-
-  // The bar shows a zoomed view around the selection (the clip takes about half the bar), so
-  // the frames are big enough to recognise. It follows the selection when it grows.
+  // The timeline shows the clip with 5 min of stream on each side. "+1 min" on the left or
+  // right end grows that side by a minute (6, 7, ... min). The clip can be stretched anywhere
+  // inside what the timeline shows. Only the recorded/downloaded stream exists, so the window
+  // stops at 0 and at the end of the stream. If the rest of the stream isn't available at all,
+  // the window is just the clip (shortening only).
+  const pad = { left: 300, right: 300 };
+  let extendable = true;
   const view = { t0: 0, t1: 1 };
+  const lim = { min: 0, max: 1 };
   const fitView = () => {
-    const pad = Math.max(10, (E.end - E.start) * 0.5);
-    view.t0 = Math.max(lim.min, E.start - pad);
-    view.t1 = Math.min(lim.max, E.end + pad);
-    if (view.t1 - view.t0 < 10) view.t1 = view.t0 + 10;
+    if (!extendable) { view.t0 = clipStart; view.t1 = clipEnd; }
+    else {
+      view.t0 = Math.max(0, Math.min(E.start, clipStart - pad.left));
+      view.t1 = Math.max(E.end, clipEnd + pad.right);
+      if (isFinite(srcEnd)) view.t1 = Math.min(view.t1, Math.max(srcEnd, E.end));
+    }
+    if (view.t1 - view.t0 < 3) view.t1 = view.t0 + 3;
+    lim.min = view.t0; lim.max = view.t1;
+  };
+  const growSide = (side, secs) => {
+    if (!extendable) return;
+    pad[side] = Math.max(0, pad[side] + secs);
+    fitView(); renderTrim(); queueStrip();
   };
   const span = () => Math.max(1, view.t1 - view.t0);
   const pct = (t) => ((t - view.t0) / span()) * 100;
@@ -2708,13 +2755,12 @@ function initTimelineTrimScrubber(E, modal) {
           ? `<img src="${media(f)}" class="filmstrip-frame" alt="" draggable="false">`
           : `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
         E.canExtend = !!r.can_extend;
-        if (!r.can_extend && (lim.min < clipStart || lim.max > clipEnd)) {
+        if (!r.can_extend && extendable) {
           // nothing outside the clip exists anywhere we can reach: trimming only
-          lim.min = clipStart; lim.max = clipEnd;
-          E.start = Math.max(E.start, lim.min); E.end = Math.min(E.end, lim.max);
+          extendable = false;
+          E.start = Math.max(E.start, clipStart); E.end = Math.min(E.end, clipEnd);
           fitView(); renderTrim(); loadStrip();
         }
-        $$(".ext-btn", modal).forEach(b => { b.disabled = !r.can_extend; });
         if (note) {
           if (r.source === "full") {
             note.style.display = "none";
@@ -2749,21 +2795,31 @@ function initTimelineTrimScrubber(E, modal) {
     headDurBadge.textContent = `${Math.round(E.duration)}s`;
     if (document.activeElement !== inpStart) inpStart.value = fmtP(E.start);
     if (document.activeElement !== inpEnd) inpEnd.value = fmtP(E.end);
-    // ruler ends of the zoomed bar (the selection itself is in the Start/End boxes)
-    spanInfo.textContent = fmt(view.t0);
-    rangeTxt.textContent = fmt(view.t1);
+    // ends of the timeline: how much stream it shows on each side of the original clip
+    spanInfo.textContent = `${fmt(view.t0)}${extendable ? ` (${Math.round((clipStart - view.t0) / 60 * 10) / 10} min before)` : ""}`;
+    rangeTxt.textContent = `${extendable ? `(${Math.round((view.t1 - clipEnd) / 60 * 10) / 10} min after) ` : ""}${fmt(view.t1)}`;
+    const gl = $("#btn-grow-left", modal), gr = $("#btn-grow-right", modal);
+    if (gl) { gl.disabled = !extendable || view.t0 <= 0.5; gl.title = gl.disabled && extendable ? "This is the start of the stream" : "Show 1 more minute before the clip"; }
+    if (gr) { gr.disabled = !extendable || (isFinite(srcEnd) && view.t1 >= srcEnd - 0.5); gr.title = gr.disabled && extendable ? "This is the end of what was recorded" : "Show 1 more minute after the clip"; }
     const pv = $("#btn-preview-range", modal);
     if (pv) pv.style.display = (Math.abs(E.start - E.mediaStart) > 0.05 || Math.abs(E.end - E.mediaEnd) > 0.05) ? "" : "none";
     if (E.updatePlayhead) E.updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
   };
 
-  // apply a new start/end from buttons/inputs: clamp, re-zoom if it left the view, redraw
+  // apply a new start/end from inputs/nudges. Typing a time outside the timeline grows it.
   const setRange = (s, e) => {
-    s = Math.max(lim.min, Math.min(s, lim.max - MIN_LEN));
-    e = Math.min(lim.max, Math.max(e, s + MIN_LEN));
+    if (extendable) {
+      s = Math.max(0, s);
+      if (isFinite(srcEnd)) e = Math.min(srcEnd, e);
+    } else {
+      s = Math.max(clipStart, s); e = Math.min(clipEnd, e);
+    }
+    s = Math.min(s, e - MIN_LEN);
+    e = Math.max(e, s + MIN_LEN);
     E.start = s; E.end = e;
-    const pad = (E.end - E.start) * 0.15;
-    if (E.start < view.t0 + pad * 0.2 || E.end > view.t1 - pad * 0.2 || (view.t1 - view.t0) > (E.end - E.start) * 4 + 20) {
+    if (extendable && (s < view.t0 || e > view.t1)) {
+      if (s < view.t0) pad.left = clipStart - s + 30;
+      if (e > view.t1) pad.right = e - clipEnd + 30;
       fitView(); queueStrip();
     }
     renderTrim();
@@ -2777,16 +2833,17 @@ function initTimelineTrimScrubber(E, modal) {
     if (bubble) bubble.textContent = fmt(absTime);
   };
 
-  // Ask first what footage exists (fast), so the bar is zoomed right before frames load
+  // Ask first what footage exists (fast), so the window is right before frames load
   fitView();
   renderTrim();
-  api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: lim.min, end: lim.max, n: 0 } })
+  api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: view.t0, end: view.t1, n: 0 } })
     .then(r => {
       if (r && !r.can_extend) {
-        lim.min = clipStart; lim.max = clipEnd;
-        E.start = Math.max(E.start, lim.min); E.end = Math.min(E.end, lim.max);
+        extendable = false;
+        E.start = Math.max(E.start, clipStart); E.end = Math.min(E.end, clipEnd);
         fitView(); renderTrim();
       }
+      renderTrim();
     })
     .catch(() => {})
     .finally(loadStrip);
@@ -2866,10 +2923,7 @@ function initTimelineTrimScrubber(E, modal) {
   };
   const onUp = () => {
     if (!drag) return;
-    const was = drag;
     drag = null;
-    // dragged to an edge of the view: re-zoom so there is room to keep going
-    if (was !== "head") setRange(E.start, E.end);
   };
   window.addEventListener("pointermove", onMove, sig);
   window.addEventListener("pointerup", onUp, sig);
@@ -2891,11 +2945,14 @@ function initTimelineTrimScrubber(E, modal) {
   $("#btn-start-plus", modal).onclick = () => setRange(E.start + 0.5, E.end);
   $("#btn-end-minus", modal).onclick = () => setRange(E.start, E.end - 0.5);
   $("#btn-end-plus", modal).onclick = () => setRange(E.start, E.end + 0.5);
-  $("#btn-min-back-1m", modal).onclick = () => setRange(E.start - 60, E.end);
-  $("#btn-min-back-10s", modal).onclick = () => setRange(E.start - 10, E.end);
-  $("#btn-min-fwd-10s", modal).onclick = () => setRange(E.start, E.end + 10);
-  $("#btn-min-fwd-1m", modal).onclick = () => setRange(E.start, E.end + 60);
-  $("#btn-reset-range", modal).onclick = () => setRange(clipStart, clipEnd);
+  // grow the timeline window on one side (the clip itself only changes when you drag/type)
+  $("#btn-grow-left", modal).onclick = () => growSide("left", 60);
+  $("#btn-grow-right", modal).onclick = () => growSide("right", 60);
+  $("#btn-reset-range", modal).onclick = () => {
+    pad.left = 300; pad.right = 300;
+    E.start = clipStart; E.end = clipEnd;
+    fitView(); renderTrim(); queueStrip();
+  };
 }
 
 /* --- Submodule 5: Hook Banner & AI Post Text Rewriter --- */

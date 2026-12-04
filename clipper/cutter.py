@@ -275,6 +275,19 @@ def _cam_max_scale() -> float:
     return float(pol.get("cam_max_upscale_ai" if ai_on else "cam_max_upscale", 2.2 if ai_on else 1.5))
 
 
+CAM_BAND_MIN, CAM_BAND_MAX = 360, 800
+
+
+def cam_band_for_box(w: int, h: int) -> int:
+    """Cam section height (px of 1920) for a user-drawn cam box of w x h: the box's shape at
+    full width, kept between CAM_BAND_MIN and CAM_BAND_MAX. The editor uses the same rule."""
+    if w <= 0 or h <= 0:
+        return 640
+    band = int(round(1080.0 * h / w))
+    band -= band % 2
+    return max(CAM_BAND_MIN, min(CAM_BAND_MAX, band))
+
+
 def plan_cam_band(layout: str, facecam_info: Optional[Dict[str, Any]],
                   cam_max_scale: Optional[float] = None) -> Optional[int]:
     """Height of the cam section for the cam + game layouts ('split', 'duo'); None for a
@@ -289,6 +302,11 @@ def plan_cam_band(layout: str, facecam_info: Optional[Dict[str, Any]],
         th_a = cam_tile_geometry(tuple(a["rect"]), 540, 700, scale)[1]
         th_b = cam_tile_geometry(tuple(b["rect"]), 540, 700, scale)[1]
         return max(300, min(700, max(th_a, th_b)))
+    if layout == "split" and info.get("custom_cam"):
+        # A box the user drew: the cam section takes the box's own shape (full width,
+        # height from its aspect), so the whole box is shown and nothing is cut off.
+        _x, _y, cw, ch = [int(v) for v in info["custom_cam"]]
+        return cam_band_for_box(cw, ch)
     if layout in ("split", "duo"):
         rect = cam_region(info, cams[0] if cams else None, src_w, src_h)
         return max(360, min(800, cam_tile_geometry(rect, 1080, 800, scale)[1]))

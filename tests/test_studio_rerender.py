@@ -245,3 +245,13 @@ def test_editor_filmstrip_reports_what_can_be_done(in_tmp, monkeypatch):
     monkeypatch.setattr(server, "_editor_clip", lambda ref: (vclip, {"vod_input": "https://youtu.be/abc"}))
     r = server.editor_filmstrip(server.EditorRef(job_id="j", idx=0, start=0, end=500, n=0))
     assert r["can_extend"] is True
+
+
+def test_drawn_cam_box_sets_the_cam_section_shape():
+    """A drawn cam box of any shape: the cam section takes that shape (within 360..800)."""
+    from clipper.cutter import plan_cam_band, cam_band_for_box
+    assert cam_band_for_box(400, 300) == 800          # 4:3 -> 810, capped at 800
+    assert cam_band_for_box(640, 360) == 608          # 16:9 (607.5 -> 608)
+    assert cam_band_for_box(900, 200) == 360          # very wide -> minimum
+    info = {"frame_size": (1920, 1080), "cams": [{"rect": [0, 0, 300, 200]}], "custom_cam": [10, 10, 640, 360]}
+    assert plan_cam_band("split", info, 1.5) == 608
