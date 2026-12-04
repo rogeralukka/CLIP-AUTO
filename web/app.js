@@ -16,7 +16,7 @@ const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
 const media = (p, bust) => p ? `/media?path=${encodeURIComponent(p)}${bust ? "&t=" + bust : ""}` : "";
 const poster = (p, bust) => p ? media(p.replace(/\.[a-zA-Z0-9]+$/, ".jpg"), bust) : "";
 const platformOf = l => /twitch\.tv/.test(l) ? "Twitch" : /youtu/.test(l) ? "YouTube" : /kick\.com/.test(l) ? "Kick" : /^[a-z]:\\|^\//i.test(l) ? "Local file" : "Link";
-const SIG = { chat_rate: ["Chat speed", "#d7ff3a"], chat_keywords: ["Chat words", "#ff4f8b"], streamer_loudness: ["Loudness", "#5aa8ff"], speech_energy: ["Speech", "#ffb23a"], youtube_heatmap: ["Replays", "#b78cff"] };
+const SIG = { chat_rate: ["Chat speed", "#F2A93B"], chat_keywords: ["Chat words", "#ff4f8b"], streamer_loudness: ["Loudness", "#5aa8ff"], speech_energy: ["Speech", "#4CC38A"], youtube_heatmap: ["Replays", "#b78cff"] };
 const STAGES = [["download", "Download"], ["transcribe", "Transcribe"], ["detect", "Find moments"], ["selection", "Review"], ["render", "Render"]];
 
 let savedDraft = {};
@@ -79,13 +79,13 @@ async function refreshSys() {
     if (!s.llm.enabled) {
       badgeHtml = '<span class="muted">off</span>';
     } else if (prov.includes("nvidia") || prov.includes("nemotron")) {
-      badgeHtml = '<span style="color:#76b900;font-weight:600" title="Active AI Engine: NVIDIA NIM (Nemotron 3.5)">🟢 NVIDIA NIM</span>';
+      badgeHtml = '<span style="color:#76b900;font-weight:600" title="Active AI Engine: NVIDIA NIM (Nemotron 3.5)">NVIDIA NIM</span>';
     } else if (prov.includes("groq")) {
-      badgeHtml = '<span style="color:#f55036;font-weight:600" title="Active AI Engine: Groq Cloud (Qwen 27B)">⚡ Groq 27B</span>';
+      badgeHtml = '<span style="color:#f55036;font-weight:600" title="Active AI Engine: Groq Cloud (Qwen 27B)">Groq 27B</span>';
     } else if (prov.includes("gemini")) {
-      badgeHtml = '<span style="color:#4285f4;font-weight:600" title="Active AI Engine: Google Gemini (Flash)">🔵 Gemini Flash</span>';
+      badgeHtml = '<span style="color:#4285f4;font-weight:600" title="Active AI Engine: Google Gemini (Flash)">Gemini Flash</span>';
     } else {
-      badgeHtml = `<span style="color:var(--ok);font-weight:600" title="Active AI Engine: ${esc(prov)}">💻 ${esc(s.llm.model || "Local GPU")}</span>`;
+      badgeHtml = `<span style="color:var(--ok);font-weight:600" title="Active AI Engine: ${esc(prov)}">${esc(s.llm.model || "Local GPU")}</span>`;
     }
     $("#sys-llm").innerHTML = badgeHtml;
     $("#sys-whisper").textContent = s.whisper_model;
@@ -145,22 +145,22 @@ function progressLine(j) {
   return `<span data-live="${j.id}">${parts.join(" · ")}</span>`;
 }
 function getLiveStatusChip(status, running) {
-  if (status === 'completed') return '<span class="chip ok">✅ STREAM FINISHED (100%)</span>';
+  if (status === 'completed') return '<span class="chip ok">STREAM FINISHED (100%)</span>';
   if (!running && status !== 'draining') return '<span class="chip">stopped</span>';
   switch (status) {
-    case 'draining': return '<span class="chip warn">🔄 FINISHING BUFFER</span>';
+    case 'draining': return '<span class="chip warn">FINISHING BUFFER</span>';
     case 'paused': return '<span class="chip warn">⏸ PAUSED</span>';
-    case 'waiting_network': return '<span class="chip bad">⚠️ NO INTERNET</span>';
+    case 'waiting_network': return '<span class="chip bad">NO INTERNET</span>';
     case 'judging': {
       const prov = (S.sys?.cascade?.active_provider || "").toLowerCase();
       const lbl = prov.includes("nvidia") ? "NVIDIA NIM" : prov.includes("groq") ? "Groq 27B" : prov.includes("gemini") ? "Gemini Flash" : "Cloud AI";
-      return `<span class="chip hot">🧠 AI JUDGE (${lbl})</span>`;
+      return `<span class="chip hot">AI JUDGE (${lbl})</span>`;
     }
-    case 'transcribing': return '<span class="chip warn">🎙️ TRANSCRIBING</span>';
-    case 'rendering': return '<span class="chip ac">🎬 RENDERING 9:16</span>';
-    case 'cutting': return '<span class="chip warn">✂️ EXTRACTING</span>';
-    case 'analyzing': return '<span class="chip blue">⚡ ANALYZING HYPE</span>';
-    case 'buffering': return '<span class="chip warn">⏳ BUFFERING</span>';
+    case 'transcribing': return '<span class="chip warn">TRANSCRIBING</span>';
+    case 'rendering': return '<span class="chip ac">RENDERING 9:16</span>';
+    case 'cutting': return '<span class="chip warn">EXTRACTING</span>';
+    case 'analyzing': return '<span class="chip blue">ANALYZING HYPE</span>';
+    case 'buffering': return '<span class="chip warn">BUFFERING</span>';
     case 'catching_up': return '<span class="chip blue">⏩ CATCHING UP</span>';
     default: return '<span class="chip ok">● LIVE LISTENING</span>';
   }
@@ -168,15 +168,15 @@ function getLiveStatusChip(status, running) {
 
 function getBadgeName(type) {
   switch (type) {
-    case 'completed': return '✅ COMPLETE';
-    case 'draining': return '🔄 DRAINING';
+    case 'completed': return 'COMPLETE';
+    case 'draining': return 'DRAINING';
     case 'paused': return '⏸️ PAUSED';
-    case 'network_warn': return '⚠️ NETWORK';
-    case 'spike': return '⚡ SPIKE';
-    case 'transcribing': return '🎙️ WHISPER';
-    case 'judge_reject': return '❌ REJECTED';
-    case 'judge_approve': return '✅ APPROVED';
-    case 'rendered': return '🎬 EXPORTED';
+    case 'network_warn': return 'NETWORK';
+    case 'spike': return 'SPIKE';
+    case 'transcribing': return 'WHISPER';
+    case 'judge_reject': return 'REJECTED';
+    case 'judge_approve': return 'APPROVED';
+    case 'rendered': return 'EXPORTED';
     default: return 'ℹ️ INFO';
   }
 }
@@ -215,9 +215,9 @@ async function renderNew() {
         <div class="row" style="justify-content:space-between;align-items:center">
           <span class="lbl" style="margin:0">Stream / Video Link</span>
           <div class="seg acc" id="srctype">
-            <button data-v="auto" class="${d.srctype === 'auto' ? 'on' : ''}">⚡ Auto-detect</button>
-            <button data-v="video" class="${d.srctype === 'video' ? 'on' : ''}">🎬 Video / VOD</button>
-            <button data-v="live" class="${d.srctype === 'live' ? 'on' : ''}">🔴 Live Stream</button>
+            <button data-v="auto" class="${d.srctype === 'auto' ? 'on' : ''}">Auto-detect</button>
+            <button data-v="video" class="${d.srctype === 'video' ? 'on' : ''}">Video / VOD</button>
+            <button data-v="live" class="${d.srctype === 'live' ? 'on' : ''}">Live Stream</button>
           </div>
         </div>
         <textarea id="links" style="margin-top:8px" placeholder="Paste YouTube, Twitch, or Kick URL here...&#10;e.g. https://www.youtube.com/watch?v=... or https://youtube.com/live/...">${esc(d.links || "")}</textarea>
@@ -271,9 +271,9 @@ async function renderNew() {
         <div class="col">
           <span class="lbl">Video quality</span>
           <select id="quality">
-            <option value="1080p" ${(d.quality || "1080p") === "1080p" ? "selected" : ""}>🎬 1080p (Source quality)</option>
-            <option value="720p" ${d.quality === "720p" ? "selected" : ""}>⚡ 720p (Data saver · 75% faster)</option>
-            <option value="480p" ${d.quality === "480p" ? "selected" : ""}>🪶 480p (Ultra saver)</option>
+            <option value="1080p" ${(d.quality || "1080p") === "1080p" ? "selected" : ""}>1080p (Source quality)</option>
+            <option value="720p" ${d.quality === "720p" ? "selected" : ""}>720p (Data saver · 75% faster)</option>
+            <option value="480p" ${d.quality === "480p" ? "selected" : ""}>480p (Ultra saver)</option>
           </select>
         </div>
         <div class="col">
@@ -314,10 +314,10 @@ async function renderNew() {
       badge.innerHTML = '';
       $("#go").textContent = "Start clipping →";
     } else if (detectedType === "live") {
-      badge.innerHTML = '<span class="chip hot" style="font-weight:700">🔴 Detected: Live Stream</span>';
+      badge.innerHTML = '<span class="chip hot" style="font-weight:700">Detected: Live Stream</span>';
       $("#go").textContent = "● Start Live Watching →";
     } else {
-      badge.innerHTML = '<span class="chip ac" style="font-weight:700">🎬 Detected: Video / VOD</span>';
+      badge.innerHTML = '<span class="chip ac" style="font-weight:700">Detected: Video / VOD</span>';
       $("#go").textContent = ls.length > 1 ? `Start ${ls.length} runs →` : "Start clipping →";
     }
     d.links = links.value;
@@ -368,7 +368,7 @@ async function renderNew() {
     const c = S.campaigns.find(x => x.id === $("#camp").value); d.camp = $("#camp").value;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
     const acc = c && c.assigned_account_id ? S.accounts.find(a => a.id === c.assigned_account_id) : null;
-    $("#rules").innerHTML = c ? `<b style="color:var(--tx)">${esc(c.name)}</b>${c.streamer ? " · " + esc(c.streamer) : ""}\n${acc ? "👤 Assigned Account: " + esc(acc.name) + "\n" : ""}Length: ${c.min_clip_length || 15}–${c.max_clip_length || 180}s\nPlatforms: ${esc((c.allowed_upload_platforms || []).join(", ") || "any")}\nHashtags: ${esc((c.required_hashtags || []).join(" ") || "none")}\n${c.required_disclosure ? "Disclosure: " + esc(c.required_disclosure) + "\n" : ""}${c.rules_note ? "\n" + esc(c.rules_note) : ""}` : "Pick a campaign to see its rules here.";
+    $("#rules").innerHTML = c ? `<b style="color:var(--tx)">${esc(c.name)}</b>${c.streamer ? " · " + esc(c.streamer) : ""}\n${acc ? "Assigned Account: " + esc(acc.name) + "\n" : ""}Length: ${c.min_clip_length || 15}–${c.max_clip_length || 180}s\nPlatforms: ${esc((c.allowed_upload_platforms || []).join(", ") || "any")}\nHashtags: ${esc((c.required_hashtags || []).join(" ") || "none")}\n${c.required_disclosure ? "Disclosure: " + esc(c.required_disclosure) + "\n" : ""}${c.rules_note ? "\n" + esc(c.rules_note) : ""}` : "Pick a campaign to see its rules here.";
   };
   $("#camp").onchange = showRules; showRules();
 
@@ -445,7 +445,7 @@ function renderLiveSessionCard(s) {
     <div class="row" style="justify-content:space-between;align-items:center">
       <div class="row" style="gap:8px;align-items:center">
         <span class="live-status-wrap">${getLiveStatusChip(status, s.running)}</span>
-        <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)">📶 ${esc(qualMode.replace('_', ' '))}</span>
+        <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)">${esc(qualMode.replace('_', ' '))}</span>
         <b class="ttl" style="max-width:440px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(s.url)}">${esc(s.url)}</b>
         <span class="muted small">since ${esc(s.started)}</span>
       </div>
@@ -458,7 +458,7 @@ function renderLiveSessionCard(s) {
           ? `<button class="btn sm ok" data-live-resume="${s.id}">Resume ▶</button>`
           : `<button class="btn sm warn" data-live-pause="${s.id}">Pause ⏸</button>`
         }
-        <button class="btn sm ghost" data-live-save="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording 💾</button>
+        <button class="btn sm ghost" data-live-save="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording </button>
         <button class="btn sm danger" data-live-stop="${s.id}">${isCompleted ? 'Clear ✕' : 'Stop Monitor ⏹'}</button>
       </div>
     </div>
@@ -592,8 +592,8 @@ function renderQueue(full = true) {
     <div class="filter-bar">
       <div class="seg" id="qfilt">
         <button data-f="all" class="${S.queueFilter === 'all' ? 'on' : ''}">All (${allCount})</button>
-        <button data-f="video" class="${S.queueFilter === 'video' ? 'on' : ''}">🎬 Videos (${vidCount})</button>
-        <button data-f="live" class="${S.queueFilter === 'live' ? 'on' : ''}">🔴 Live (${liveCount})</button>
+        <button data-f="video" class="${S.queueFilter === 'video' ? 'on' : ''}">Videos (${vidCount})</button>
+        <button data-f="live" class="${S.queueFilter === 'live' ? 'on' : ''}">Live (${liveCount})</button>
       </div>
       <button class="btn ghost" id="clr">Clear finished</button>
       <a class="btn pri" href="#new">＋ New run</a>
@@ -685,7 +685,7 @@ function renderClips() {
           type: "live",
           id: key,
           streamer: strName,
-          title: `🔴 Live Stream: ${strName.toUpperCase()}`,
+          title: `Live Stream: ${strName.toUpperCase()}`,
           thumbnail: c.path ? poster(c.path, c.created_at) : "",
           url: c.stream_url || (c.streamer_platform === "twitch" ? `https://twitch.tv/${strName}` : "https://youtube.com"),
           created_at: c.formatted_time || "",
@@ -736,8 +736,8 @@ function renderClips() {
     <div class="filter-bar">
       <div class="seg" id="c-srcfilt">
         <button data-sf="all" class="${sFilt === 'all' ? 'on' : ''}">All (${totalAllClips})</button>
-        <button data-sf="video" class="${sFilt === 'video' ? 'on' : ''}">🎬 Videos (${totalVideoClips})</button>
-        <button data-sf="live" class="${sFilt === 'live' ? 'on' : ''}">🔴 Live (${totalLiveClips})</button>
+        <button data-sf="video" class="${sFilt === 'video' ? 'on' : ''}">Videos (${totalVideoClips})</button>
+        <button data-sf="live" class="${sFilt === 'live' ? 'on' : ''}">Live (${totalLiveClips})</button>
       </div>
       <div class="seg" id="c-stfilt">
         ${["all", "kept", "pending", "rejected"].map(f => `<button data-stf="${f}" class="${statusFilt === f ? 'on' : ''}">${f}</button>`).join("")}
@@ -771,7 +771,7 @@ function renderSourceSectionHtml(source) {
   const keptCount = source.clips.filter(c => c.status === "KEPT").length;
   const thumbHtml = source.thumbnail
     ? `<img src="${esc(source.thumbnail)}" class="source-thumb" alt="">`
-    : `<div class="source-thumb-fallback">${isLive ? '🔴' : '▶'}</div>`;
+    : `<div class="source-thumb-fallback">${isLive ? '' : '▶'}</div>`;
 
   return `
   <section class="source-section" data-sid="${esc(source.id)}">
@@ -780,7 +780,7 @@ function renderSourceSectionHtml(source) {
       <div class="source-info">
         <a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="${esc(source.title)}">${esc(source.title)}</a>
         <div class="source-meta">
-          <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? '🔴 Live Stream' : '🎬 Video'}</span>
+          <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? 'Live Stream' : 'Video'}</span>
           <span class="chip">${platformOf(source.url)}</span>
           ${source.created_at ? `<span class="muted small mono">${esc(source.created_at)}</span>` : ''}
           <span class="chip ok">${keptCount} kept</span>
@@ -828,10 +828,10 @@ function renderSingleClipHtml(c, n, source) {
       </div>
       ${c.sub_scores ? `
         <div class="row" style="gap:4px;margin:3px 0 6px;flex-wrap:wrap">
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Opening hook power (0-10)">🪝 Hook ${c.sub_scores.hook ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Story flow & pacing (0-10)">🌊 Flow ${c.sub_scores.flow ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Streamer emotion / energy (0-10)">⚡ Emo ${c.sub_scores.emotion ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Standalone clarity (0-10)">🎯 Solo ${c.sub_scores.standalone ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Opening hook power (0-10)">Hook ${c.sub_scores.hook ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Story flow & pacing (0-10)">Flow ${c.sub_scores.flow ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Streamer emotion / energy (0-10)">Emo ${c.sub_scores.emotion ?? "-"}</span>
+          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Standalone clarity (0-10)">Solo ${c.sub_scores.standalone ?? "-"}</span>
         </div>
       ` : ""}
       ${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ""}
@@ -850,9 +850,9 @@ function renderSingleClipHtml(c, n, source) {
         <button class="btn rej ${isRej ? "on" : ""}" data-st="REJECTED">✕ Reject</button>
       </div>
       <div class="row" style="gap:8px;flex-wrap:nowrap">
-        <button class="btn pri sm" data-open-editor style="flex:1;font-weight:700">✏️ Edit in Studio</button>
+        <button class="btn pri sm" data-open-editor style="flex:1;font-weight:700">Edit in Studio</button>
         <a class="btn sm" href="${media(c.path)}" download title="Download the clip">⬇</a>
-        ${c._sourceType === "live" ? `<button class="btn sm ghost danger" data-del-live-clip="${esc(fn)}" title="Delete this clip">🗑</button>` : ""}
+        ${c._sourceType === "live" ? `<button class="btn sm ghost danger" data-del-live-clip="${esc(fn)}" title="Delete this clip"></button>` : ""}
       </div>
 
       <!-- AI Training Rating Bar -->
@@ -868,17 +868,17 @@ function renderSingleClipHtml(c, n, source) {
         </div>
         <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:4px">
           ${[
-            ["viral", "🔥 Viral Payoff"],
-            ["reaction", "🎙️ Good Reaction"],
-            ["cut_early", "✂️ Cut Early"],
-            ["hollow", "🕳️ Hollow"]
+            ["viral", "Viral Payoff"],
+            ["reaction", "Good Reaction"],
+            ["cut_early", "Cut Early"],
+            ["hollow", "Hollow"]
           ].map(([tag, label]) => `
             <button class="fchip ${(c.user_tag === tag) ? 'on' : ''}" data-tag="${tag}" data-fn="${esc(fn)}">${label}</button>
           `).join('')}
         </div>
       </div>
 
-      ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>📅 Add to Publish plan</button>`}
+      ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>Add to Publish plan</button>`}
       <details class="cap-details">
         <summary>Post captions</summary>
         <div class="col" style="margin-top:8px">
@@ -979,7 +979,7 @@ function setupClipsDelegated() {
       const star = parseInt(btn.dataset.star, 10);
       try {
         await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: star } });
-        toast(`Rated ${star}/5 ⭐ · AI judge trained!`);
+        toast(`Rated ${star}/5 · AI judge trained!`);
         refresh();
       } catch (e) { toast(e.message, true); }
     });
@@ -1310,7 +1310,7 @@ function openStudioEditor(clip) {
     <div class="studio-header">
       <div class="studio-header-title">
         <button class="btn ghost sm" id="ed-close-btn" title="Close (Esc)">✕</button>
-        <span class="chip ${isLive ? 'hot' : 'ac'} nowrap">${isLive ? '● Live' : 'Video'}</span>
+        <span class="chip ${isLive ? 'hot' : 'ac'} nowrap">${isLive ? 'Live' : 'Video'}</span>
         <span class="studio-title-text" id="ed-top-title" title="${esc(E.hookTitle || E.fn)}">${esc(E.hookTitle || E.fn)}</span>
         <span class="chip nowrap" id="ed-header-dur-badge">${Math.round(E.duration)}s</span>
       </div>
@@ -1366,7 +1366,7 @@ function openStudioEditor(clip) {
         <div class="studio-player-bar">
           <button class="btn sm" id="ed-play-toggle">⏸ Pause</button>
           <span class="mono small muted" id="ed-time-display">${fmt(E.start)} / ${fmt(E.end)}</span>
-          <button class="btn sm ghost" id="ed-mute-toggle">🔊 Unmute</button>
+          <button class="btn sm ghost" id="ed-mute-toggle">Unmute</button>
         </div>
       </div>
 
@@ -1375,7 +1375,7 @@ function openStudioEditor(clip) {
         <div id="ed-remake-progress-card" class="ed-remake-progress-banner" style="display:none">
           <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
             <div class="row" style="gap:8px;align-items:center">
-              <div class="spin" style="width:15px;height:15px;border-width:2px;border-top-color:#00e5ff"></div>
+              <div class="spin" style="width:15px;height:15px;border-width:2px;border-top-color:var(--ac)"></div>
               <span id="ed-remake-status-txt" style="font-weight:700;color:var(--tx);font-size:13px">Rendering vertical clip on NVENC GPU...</span>
             </div>
             <div class="row" style="gap:10px;align-items:center">
@@ -1521,7 +1521,7 @@ function openStudioEditor(clip) {
         <div class="studio-tab-panel" data-panel="post">
           <div class="row" style="justify-content:space-between;align-items:center">
             <span class="small muted">Title, description and tags used when you post or schedule this clip.</span>
-            <button class="btn sm pri" id="ed-ai-write-btn">✨ Write again with AI</button>
+            <button class="btn sm pri" id="ed-ai-write-btn">Write again with AI</button>
           </div>
           <div class="col" style="gap:4px">
             <span class="lbl">Title</span>
@@ -1724,7 +1724,7 @@ function initEditorPlayback(E, modal) {
       m.muted = !m.muted;
       const f = follower();
       if (f) f.muted = true;
-      muteBtn.textContent = m.muted ? "🔊 Unmute" : "🔇 Mute";
+      muteBtn.textContent = m.muted ? "Unmute" : "Mute";
     };
   }
 
@@ -1935,7 +1935,7 @@ function initCaptionDragAndSnap(E, modal) {
     const py = E.captionY * sy;
     capBox.style.left = `${px}px`;
     capBox.style.top = `${py}px`;
-    posChip.textContent = `Caption: X ${Math.round(E.captionX)} | Y ${Math.round(E.captionY)} ${isSnapped ? '⚡ SNAPPED' : ''}`;
+    posChip.textContent = `Caption: X ${Math.round(E.captionX)} | Y ${Math.round(E.captionY)} ${isSnapped ? 'SNAPPED' : ''}`;
   };
 
   const applyPresetStyle = (pName) => {
@@ -3266,7 +3266,7 @@ function initRemakeExecution(E, modal) {
         E.isRemaking = false;
         if (E.markSaved) E.markSaved();
         remakeBtn.innerHTML = '<span>✓ Saved & Re-Made!</span>';
-        remakeBtn.style.background = "#00ff66";
+        remakeBtn.style.background = "var(--ok)";
         remakeBtn.style.opacity = "";
         if (progBar) progBar.style.width = "100%";
         if (progPct) progPct.textContent = "100%";
@@ -3665,22 +3665,22 @@ async function renderLive(full = true, liveData = null) {
   };
 
   const getStatusChip = (status, running) => {
-    if (status === 'completed') return '<span class="chip ok">✅ STREAM FINISHED (100%)</span>';
+    if (status === 'completed') return '<span class="chip ok">STREAM FINISHED (100%)</span>';
     if (!running && status !== 'draining') return '<span class="chip">stopped</span>';
     switch (status) {
-      case 'draining': return '<span class="chip warn">🔄 FINISHING BUFFER</span>';
+      case 'draining': return '<span class="chip warn">FINISHING BUFFER</span>';
       case 'paused': return '<span class="chip warn">⏸ PAUSED</span>';
-      case 'waiting_network': return '<span class="chip bad">⚠️ NO INTERNET</span>';
+      case 'waiting_network': return '<span class="chip bad">NO INTERNET</span>';
       case 'judging': {
         const prov = (S.sys?.cascade?.active_provider || "").toLowerCase();
         const lbl = prov.includes("nvidia") ? "NVIDIA NIM" : prov.includes("groq") ? "Groq 27B" : prov.includes("gemini") ? "Gemini Flash" : "Cloud AI";
-        return `<span class="chip hot">🧠 AI JUDGE (${lbl})</span>`;
+        return `<span class="chip hot">AI JUDGE (${lbl})</span>`;
       }
-      case 'transcribing': return '<span class="chip warn">🎙️ TRANSCRIBING</span>';
-      case 'rendering': return '<span class="chip ac">🎬 RENDERING 9:16</span>';
-      case 'cutting': return '<span class="chip warn">✂️ EXTRACTING</span>';
-      case 'analyzing': return '<span class="chip blue">⚡ ANALYZING HYPE</span>';
-      case 'buffering': return '<span class="chip warn">⏳ BUFFERING</span>';
+      case 'transcribing': return '<span class="chip warn">TRANSCRIBING</span>';
+      case 'rendering': return '<span class="chip ac">RENDERING 9:16</span>';
+      case 'cutting': return '<span class="chip warn">EXTRACTING</span>';
+      case 'analyzing': return '<span class="chip blue">ANALYZING HYPE</span>';
+      case 'buffering': return '<span class="chip warn">BUFFERING</span>';
       case 'catching_up': return '<span class="chip blue">⏩ CATCHING UP</span>';
       default: return '<span class="chip ok">● LIVE LISTENING</span>';
     }
@@ -3688,15 +3688,15 @@ async function renderLive(full = true, liveData = null) {
 
   const getBadgeName = (type) => {
     switch (type) {
-      case 'completed': return '✅ COMPLETE';
-      case 'draining': return '🔄 DRAINING';
+      case 'completed': return 'COMPLETE';
+      case 'draining': return 'DRAINING';
       case 'paused': return '⏸️ PAUSED';
-      case 'network_warn': return '⚠️ NETWORK';
-      case 'spike': return '⚡ SPIKE';
-      case 'transcribing': return '🎙️ WHISPER';
-      case 'judge_reject': return '❌ REJECTED';
-      case 'judge_approve': return '✅ APPROVED';
-      case 'rendered': return '🎬 EXPORTED';
+      case 'network_warn': return 'NETWORK';
+      case 'spike': return 'SPIKE';
+      case 'transcribing': return 'WHISPER';
+      case 'judge_reject': return 'REJECTED';
+      case 'judge_approve': return 'APPROVED';
+      case 'rendered': return 'EXPORTED';
       default: return 'ℹ️ INFO';
     }
   };
@@ -3720,7 +3720,7 @@ async function renderLive(full = true, liveData = null) {
       <div class="row" style="justify-content:space-between;align-items:center">
         <div class="row" style="gap:8px;align-items:center">
           <span class="live-status-wrap">${getStatusChip(status, s.running)}</span>
-          <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Capture Bandwidth Mode">📶 ${esc(qualMode.replace('_', ' '))}</span>
+          <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Capture Bandwidth Mode">${esc(qualMode.replace('_', ' '))}</span>
           <b class="ttl" style="max-width:440px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.url)}</b>
           <span class="muted small">since ${esc(s.started)}</span>
         </div>
@@ -3733,7 +3733,7 @@ async function renderLive(full = true, liveData = null) {
             ? `<button class="btn sm ok" data-resume="${s.id}">Resume ▶</button>`
             : `<button class="btn sm warn" data-pause="${s.id}">Pause ⏸</button>`
           }
-          <button class="btn sm ghost" data-saverec="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording 💾</button>
+          <button class="btn sm ghost" data-saverec="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording </button>
           <button class="btn sm danger" data-stop="${s.id}">${isCompleted ? 'Clear ✕' : 'Stop Monitor ⏹'}</button>
         </div>
       </div>
@@ -3762,7 +3762,7 @@ async function renderLive(full = true, liveData = null) {
               <span class="live-ev-badge ${esc(ev.type)}">${getBadgeName(ev.type)}</span>
               <div class="live-ev-msg">
                 <span>${esc(ev.text)}</span>
-                ${ev.reason ? `<div class="live-ev-reason">💡 AI Judge Note: ${esc(ev.reason)}</div>` : ''}
+                ${ev.reason ? `<div class="live-ev-reason">AI Judge Note: ${esc(ev.reason)}</div>` : ''}
               </div>
             </div>
           `).join('') : '<div class="muted small" style="padding:6px 0;text-align:center">Actively capturing stream buffer from start — audio scanning runs continuously...</div>'}
@@ -3777,9 +3777,9 @@ async function renderLive(full = true, liveData = null) {
     const isYt = c.streamer_platform === "youtube" || (c.filename && (c.filename.includes("yt_") || c.filename.includes("youtube")));
     const streamerLabel = c.streamer_name || (isTwitch ? "twitch" : isYt ? "youtube" : "stream");
     const streamerBadge = isTwitch
-      ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(145,71,255,0.18);color:#bf94ff;border:1px solid rgba(145,71,255,0.3)">🟣 ${esc(streamerLabel)}</span>`
+      ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(145,71,255,0.18);color:#bf94ff;border:1px solid rgba(145,71,255,0.3)">${esc(streamerLabel)}</span>`
       : isYt
-      ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,0,0,0.15);color:#ff6b6b;border:1px solid rgba(255,0,0,0.3)">🔴 YouTube</span>`
+      ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,0,0,0.15);color:#ff6b6b;border:1px solid rgba(255,0,0,0.3)">YouTube</span>`
       : `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.08);color:var(--tx)">● Live</span>`;
 
     const timeDisplay = c.formatted_time || c.timestamp || "";
@@ -3788,7 +3788,7 @@ async function renderLive(full = true, liveData = null) {
     <div class="clip" data-fn="${esc(c.filename)}">
       ${c.media_deleted ? `
         <div class="phone" style="display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.4);border-radius:8px;aspect-ratio:9/16;text-align:center;padding:14px">
-          <div style="font-size:30px;margin-bottom:8px">💾</div>
+          <div style="font-size:30px;margin-bottom:8px"></div>
           <b style="font-size:12px;color:var(--ok)">Video File Removed</b>
           <span class="muted small" style="margin-top:4px">${c.freed_mb ? c.freed_mb + ' MB freed' : 'Space freed'}</span>
           <span class="small" style="color:var(--ac);font-weight:600;margin-top:8px">✓ AI Taste Preserved</span>
@@ -3807,10 +3807,10 @@ async function renderLive(full = true, liveData = null) {
         <span class="muted small mono">${esc(c.layout || "9:16 portrait")}</span>
         ${c.sub_scores ? `
           <div class="row" style="gap:4px;margin:3px 0 6px;flex-wrap:wrap">
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">🪝 Hook ${c.sub_scores.hook ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">🌊 Flow ${c.sub_scores.flow ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">⚡ Emo ${c.sub_scores.emotion ?? "-"}</span>
-            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">🎯 Solo ${c.sub_scores.standalone ?? "-"}</span>
+            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">Hook ${c.sub_scores.hook ?? "-"}</span>
+            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">Flow ${c.sub_scores.flow ?? "-"}</span>
+            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">Emo ${c.sub_scores.emotion ?? "-"}</span>
+            <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)">Solo ${c.sub_scores.standalone ?? "-"}</span>
           </div>
         ` : ""}
 
@@ -3827,10 +3827,10 @@ async function renderLive(full = true, liveData = null) {
           </div>
           <div class="row" style="gap:4px;flex-wrap:wrap">
             ${[
-              ["viral", "🔥 Viral Payoff"],
-              ["reaction", "🎙️ Good Reaction"],
-              ["cut_early", "✂️ Cut Early"],
-              ["hollow", "🕳️ Hollow"]
+              ["viral", "Viral Payoff"],
+              ["reaction", "Good Reaction"],
+              ["cut_early", "Cut Early"],
+              ["hollow", "Hollow"]
             ].map(([tag, label]) => `
               <button class="fchip ${(c.user_tag === tag) ? 'on' : ''}" data-tag="${tag}" data-fn="${esc(c.filename)}">${label}</button>
             `).join('')}
@@ -3843,8 +3843,8 @@ async function renderLive(full = true, liveData = null) {
             <span class="muted small">Saved in data/ai_feedback.json</span>
             <button class="btn sm danger" data-delclip="${esc(c.filename)}" data-purge="true" title="Remove this card from view">Remove Card ✕</button>
           ` : `
-            <a class="btn sm" href="${media(c.path)}" download>Download 💾</a>
-            <button class="btn sm danger" data-delclip="${esc(c.filename)}" data-purge="false" title="Delete video file to free disk storage while keeping AI taste training data">Free Storage 🗑️</button>
+            <a class="btn sm" href="${media(c.path)}" download>Download </a>
+            <button class="btn sm danger" data-delclip="${esc(c.filename)}" data-purge="false" title="Delete video file to free disk storage while keeping AI taste training data">Free Storage </button>
           `}
         </div>
       </div>
@@ -3892,7 +3892,7 @@ async function renderLive(full = true, liveData = null) {
             ? `<button class="btn sm ok" data-resume="${s.id}">Resume ▶</button>`
             : `<button class="btn sm warn" data-pause="${s.id}">Pause ⏸</button>`
           }
-          <button class="btn sm ghost" data-saverec="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording 💾</button>
+          <button class="btn sm ghost" data-saverec="${s.id}" title="Save full recorded stream buffer (.ts)">Save Recording </button>
           <button class="btn sm danger" data-stop="${s.id}">${isCompleted ? 'Clear ✕' : 'Stop Monitor ⏹'}</button>`;
       }
 
@@ -3921,7 +3921,7 @@ async function renderLive(full = true, liveData = null) {
               <span class="live-ev-badge ${esc(ev.type)}">${getBadgeName(ev.type)}</span>
               <div class="live-ev-msg">
                 <span>${esc(ev.text)}</span>
-                ${ev.reason ? `<div class="live-ev-reason">💡 AI Judge Note: ${esc(ev.reason)}</div>` : ''}
+                ${ev.reason ? `<div class="live-ev-reason">AI Judge Note: ${esc(ev.reason)}</div>` : ''}
               </div>
             </div>
           `).join('') : '<div class="muted small" style="padding:6px 0;text-align:center">Actively capturing stream buffer from start — audio scanning runs continuously...</div>';
@@ -3994,7 +3994,7 @@ async function renderLive(full = true, liveData = null) {
           if (phone) {
             phone.outerHTML = `
               <div class="phone" style="display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(0,0,0,0.4);border-radius:8px;aspect-ratio:9/16;text-align:center;padding:14px">
-                <div style="font-size:30px;margin-bottom:8px">💾</div>
+                <div style="font-size:30px;margin-bottom:8px"></div>
                 <b style="font-size:12px;color:var(--ok)">Video File Removed</b>
                 <span class="muted small" style="margin-top:4px">${c.freed_mb ? c.freed_mb + ' MB freed' : 'Space freed'}</span>
                 <span class="small" style="color:var(--ac);font-weight:600;margin-top:8px">✓ AI Taste Preserved</span>
@@ -4128,7 +4128,7 @@ async function renderLive(full = true, liveData = null) {
           if (clipObj) clipObj.user_rating = star;
           try {
             await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: star } });
-            toast(`Rated ${star}/5 ⭐ · AI judge trained with feedback!`);
+            toast(`Rated ${star}/5 · AI judge trained with feedback!`);
           } catch (err) { toast(err.message, true); }
           return;
         }
@@ -4194,9 +4194,9 @@ async function renderLive(full = true, liveData = null) {
       <span class="lbl" style="margin:0">Bandwidth Mode:</span>
       <div class="seg acc" id="lqual">
         ${[
-          ["data_saver", "⚡ Data Saver (720p) · ~75% less data"],
-          ["ultra_saver", "🪶 Ultra Saver (480p) · ~90% less data"],
-          ["source", "🎬 Full Quality (1080p source)"]
+          ["data_saver", "Data Saver (720p) · ~75% less data"],
+          ["ultra_saver", "Ultra Saver (480p) · ~90% less data"],
+          ["source", "Full Quality (1080p source)"]
         ].map(([v, l]) =>
           `<button data-v="${v}" class="${(S.liveQual || 'data_saver') === v ? "on" : ""}">${l}</button>`
         ).join("")}
@@ -4274,7 +4274,7 @@ async function renderCampaigns() {
   <div class="grid2" style="grid-template-columns:280px 1fr">
     <div class="camp-list">${S.campaigns.map(c => {
       const a = S.accounts.find(x => x.id === c.assigned_account_id);
-      return `<a href="#campaigns/${c.id}" class="${c.id === cur.id ? "on" : ""}"><b>${esc(c.name || c.id)}</b><small>${esc(c.streamer || "")} ${c.platform ? "· " + esc(c.platform) : ""}${a ? " · 👤 " + esc(a.name) : ""}</small></a>`;
+      return `<a href="#campaigns/${c.id}" class="${c.id === cur.id ? "on" : ""}"><b>${esc(c.name || c.id)}</b><small>${esc(c.streamer || "")} ${c.platform ? "· " + esc(c.platform) : ""}${a ? " · " + esc(a.name) : ""}</small></a>`;
     }).join("") || '<div class="empty">No campaigns yet</div>'}</div>
     <div class="card"><div class="formgrid">
       <div class="col"><span class="lbl">Campaign name</span><input type="text" id="c-name" value="${esc(cur.name)}" placeholder="e.g. Streamer GTA 6 clipping"></div>
@@ -4288,7 +4288,7 @@ async function renderCampaigns() {
       <div class="col" style="grid-column:1/-1"><span class="lbl">Assigned Creator Account</span>
         <select id="c-acct">
           <option value="">-- No Account Linked --</option>
-          ${S.accounts.map(a => `<option value="${esc(a.id)}" ${cur.assigned_account_id === a.id ? "selected" : ""}>👤 ${esc(a.name)}</option>`).join("")}
+          ${S.accounts.map(a => `<option value="${esc(a.id)}" ${cur.assigned_account_id === a.id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select>
       </div>
       <div class="col" style="grid-column:1/-1"><span class="lbl">Required disclosure</span><input type="text" id="c-disc" value="${esc(cur.required_disclosure)}"></div>
@@ -4362,7 +4362,7 @@ async function renderBounties(force = true) {
     </div>
     <div class="row" style="gap:8px">
       <button class="btn ${BOUNTIES.adding ? "" : "pri"}" id="bounty-toggle-add">${BOUNTIES.adding ? "✕ Close Form" : "＋ Add Custom Bounty"}</button>
-      <a class="btn" href="#schedule">👤 Manage Accounts (${accounts.length})</a>
+      <a class="btn" href="#schedule">Manage Accounts (${accounts.length})</a>
     </div>
   </div>
 
@@ -4387,7 +4387,7 @@ async function renderBounties(force = true) {
     <span>•</span>
     <span><b>$${totalPool.toLocaleString()}+</b> in Tracked Reward Pools</span>
     <span>•</span>
-    <span>👤 <b>${accounts.length}</b> Account Profile${accounts.length === 1 ? "" : "s"} Ready</span>
+    <span><b>${accounts.length}</b> Account Profile${accounts.length === 1 ? "" : "s"} Ready</span>
     <span style="flex:1"></span>
     <span class="small">Link bounties below to auto-route clips into that account's schedule.</span>
   </div>`}
@@ -4398,12 +4398,12 @@ async function renderBounties(force = true) {
     <div class="seg" id="bounty-filters">
       ${[
         ["all", "All Bounties (" + bounties.length + ")"],
-        ["hot", "🔥 Hot Pools (" + bounties.filter(b => b.status === "HOT" && !b.example).length + ")"],
+        ["hot", "Hot Pools (" + bounties.filter(b => b.status === "HOT" && !b.example).length + ")"],
         ["vyro", "Vyro ($2.50–$3.00 CPM)"],
         ["discord", "Streamer Discords (Kai/Adin/Speed)"],
         ["whop", "Whop Rewards"],
         ["cliptech", "Clip.tech"],
-        ["linked", "👤 My Linked Bounties (" + bounties.filter(b => b.assigned_account_id).length + ")"]
+        ["linked", "My Linked Bounties (" + bounties.filter(b => b.assigned_account_id).length + ")"]
       ].map(([k, label]) => `<button data-bf="${k}" class="${BOUNTIES.filter === k ? "on" : ""}">${label}</button>`).join("")}
     </div>
   </div>
@@ -4437,7 +4437,7 @@ function bountyAddForm(accounts) {
       <div class="col"><span class="lbl">Budget Remaining</span><input type="text" id="b-budget" placeholder="e.g. Active this month / $18k left"></div>
       <div class="col"><span class="lbl">Status</span>
         <select id="b-status">
-          <option value="HOT">🔥 HOT (Active / High Reward)</option>
+          <option value="HOT">HOT (Active / High Reward)</option>
           <option value="ACTIVE">● ACTIVE (Open)</option>
         </select>
       </div>
@@ -4456,7 +4456,7 @@ function bountyAddForm(accounts) {
       <div class="col" style="grid-column:1/-1"><span class="lbl">Link to Creator Account</span>
         <select id="b-acct">
           <option value="">-- No Account Linked Yet --</option>
-          ${accounts.map(a => `<option value="${esc(a.id)}">👤 ${esc(a.name)}</option>`).join("")}
+          ${accounts.map(a => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}
         </select>
       </div>
       <div class="col" style="grid-column:1/-1"><span class="lbl">Rules / Submission Notes</span>
@@ -4478,8 +4478,8 @@ function bountyCardHtml(b, accounts) {
     <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap">
       <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
         <span class="chip ${b.source === "discord" ? "acc" : "ok"}">${esc(b.source_name || b.source)}</span>
-        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">🔥 HOT</span>' : '<span class="chip ok">● ACTIVE</span>'}
-        ${b.is_imported ? '<span class="chip ac" title="Imported as local campaign preset">⚡ Campaign Ready</span>' : ""}
+        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">HOT</span>' : '<span class="chip ok">● ACTIVE</span>'}
+        ${b.is_imported ? '<span class="chip ac" title="Imported as local campaign preset">Campaign Ready</span>' : ""}
       </div>
       ${isCustom || b.example ? `<button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>` : ""}
     </div>
@@ -4513,7 +4513,7 @@ function bountyCardHtml(b, accounts) {
       <div class="row" style="gap:6px">
         <select class="bounty-acct-sel" data-bid="${esc(b.id)}" style="flex:1">
           <option value="">-- No Account Linked --</option>
-          ${accounts.map(a => `<option value="${esc(a.id)}" ${b.assigned_account_id === a.id ? "selected" : ""}>👤 ${esc(a.name)}</option>`).join("")}
+          ${accounts.map(a => `<option value="${esc(a.id)}" ${b.assigned_account_id === a.id ? "selected" : ""}>${esc(a.name)}</option>`).join("")}
         </select>
         ${b.assigned_account_id ? `<button class="btn sm ghost" data-unlink="${esc(b.id)}" title="Unlink account">✕</button>` : ""}
       </div>
@@ -4524,7 +4524,7 @@ function bountyCardHtml(b, accounts) {
       <a class="btn sm ghost" href="${esc(b.url || "#")}" target="_blank" rel="noopener">Open Bounty ↗</a>
       <div class="row" style="gap:6px">
         <button class="btn sm ${b.is_imported ? "ghost" : ""}" data-import-bounty="${esc(b.id)}">${b.is_imported ? "Re-import" : "Import Campaign"}</button>
-        <button class="btn sm pri" data-clip-bounty="${esc(b.id)}">Start Clipping ✂</button>
+        <button class="btn sm pri" data-clip-bounty="${esc(b.id)}">Start Clipping </button>
       </div>
     </div>
   </div>`;
@@ -4643,7 +4643,7 @@ function bindBounties(accounts) {
       } catch (e) {
         toast(e.message || "Failed to start clipping", true);
         btn.disabled = false;
-        btn.textContent = "Start Clipping ✂";
+        btn.textContent = "Start Clipping ";
       }
     };
   });
@@ -4672,11 +4672,11 @@ async function renderSettings() {
   const cas = s.cascade || {};
   const localOnlyModels = models.filter(m => !m.startsWith("groq-") && !m.startsWith("nvidia-") && !m.startsWith("gemini-"));
   const engineOptions = [
-    { id: "nvidia-nemotron", name: "🟢 NVIDIA NIM (Nemotron 3.5 & MiniMax Flash · Priority)" },
-    { id: "groq-qwen27b", name: "⚡ Groq Cloud (Qwen 27B · Instant ~0.8s Priority)" },
-    { id: "gemini-flash", name: "🔵 Google Gemini (Gemini 3.8 Flash Priority)" },
-    { id: "auto", name: "🔄 Auto Cascade (Fastest Available · Groq -> NVIDIA -> Gemini -> Local)" },
-    ...localOnlyModels.map(m => ({ id: m, name: `💻 Local GPU: ${m}` }))
+    { id: "nvidia-nemotron", name: "NVIDIA NIM (Nemotron 3.5 & MiniMax Flash · Priority)" },
+    { id: "groq-qwen27b", name: "Groq Cloud (Qwen 27B · Instant ~0.8s Priority)" },
+    { id: "gemini-flash", name: "Google Gemini (Gemini 3.8 Flash Priority)" },
+    { id: "auto", name: "Auto Cascade (Fastest Available · Groq -> NVIDIA -> Gemini -> Local)" },
+    ...localOnlyModels.map(m => ({ id: m, name: `Local GPU: ${m}` }))
   ];
   const curModel = s.llm.model || "nvidia-nemotron";
   main.innerHTML = `
@@ -4686,10 +4686,10 @@ async function renderSettings() {
       <div class="row" style="justify-content:space-between"><div><b>Cloud AI Cascade Judge</b><div class="muted small">Uses free ultra-fast cloud models (Groq LPU ~0.8s, NVIDIA Nemotron, Gemini) with seamless offline local GPU fallback.</div></div>
         <label class="switch"><input type="checkbox" id="s-llm" ${s.llm.enabled ? "checked" : ""}><span></span></label></div>
       <div class="row" style="gap:6px;flex-wrap:wrap;margin:-4px 0 6px">
-        <span class="chip ${cas.providers_configured?.groq ? 'ok' : 'warn'}">⚡ Groq Cloud: ${cas.providers_configured?.groq ? 'Connected' : 'No key'}</span>
-        <span class="chip ${cas.providers_configured?.nvidia ? 'ok' : 'warn'}">🟢 NVIDIA NIM: ${cas.providers_configured?.nvidia ? 'Connected' : 'No key'}</span>
-        <span class="chip ${cas.providers_configured?.gemini ? 'ok' : 'warn'}">🔵 Google Gemini: ${cas.providers_configured?.gemini ? 'Connected' : 'No key'}</span>
-        <span class="chip ok">💻 Local GPU: Ready</span>
+        <span class="chip ${cas.providers_configured?.groq ? 'ok' : 'warn'}">Groq Cloud: ${cas.providers_configured?.groq ? 'Connected' : 'No key'}</span>
+        <span class="chip ${cas.providers_configured?.nvidia ? 'ok' : 'warn'}">NVIDIA NIM: ${cas.providers_configured?.nvidia ? 'Connected' : 'No key'}</span>
+        <span class="chip ${cas.providers_configured?.gemini ? 'ok' : 'warn'}">Google Gemini: ${cas.providers_configured?.gemini ? 'Connected' : 'No key'}</span>
+        <span class="chip ok">Local GPU: Ready</span>
       </div>
       <div class="col"><span class="lbl">Primary AI Judge Engine</span>
         <select id="s-model">
