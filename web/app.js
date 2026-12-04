@@ -162,7 +162,7 @@ function getLiveStatusChip(status, running) {
     case 'analyzing': return '<span class="chip blue">ANALYZING HYPE</span>';
     case 'buffering': return '<span class="chip warn">BUFFERING</span>';
     case 'catching_up': return '<span class="chip blue">⏩ CATCHING UP</span>';
-    default: return '<span class="chip ok">● LIVE LISTENING</span>';
+    default: return '<span class="chip ok">LIVE LISTENING</span>';
   }
 }
 
@@ -203,35 +203,32 @@ async function renderNew() {
   d.count = d.count || "Auto";
 
   main.innerHTML = `
-  <div class="head">
-    <div>
-      <h1>New run</h1>
-      <p>Paste a video, VOD, or live stream link to generate captioned viral clips automatically.</p>
-    </div>
-  </div>
-  <div class="grid2">
-    <div class="card col" style="gap:14px">
-      <div class="col">
-        <div class="row" style="justify-content:space-between;align-items:center">
-          <span class="lbl" style="margin:0">Stream / Video Link</span>
-          <div class="seg acc" id="srctype">
-            <button data-v="auto" class="${d.srctype === 'auto' ? 'on' : ''}">Auto-detect</button>
-            <button data-v="video" class="${d.srctype === 'video' ? 'on' : ''}">Video / VOD</button>
-            <button data-v="live" class="${d.srctype === 'live' ? 'on' : ''}">Live Stream</button>
-          </div>
+  <div class="composer-page">
+    <h1>What should we clip?</h1>
+    <div class="composer">
+      <textarea id="links" rows="2" placeholder="Paste a YouTube, Twitch or Kick link (one per line for several)">${esc(d.links || "")}</textarea>
+      <div class="composer-bar">
+        <div class="seg acc" id="srctype">
+          <button data-v="auto" class="${d.srctype === 'auto' ? 'on' : ''}">Auto</button>
+          <button data-v="video" class="${d.srctype === 'video' ? 'on' : ''}">Video</button>
+          <button data-v="live" class="${d.srctype === 'live' ? 'on' : ''}">Live</button>
         </div>
-        <textarea id="links" style="margin-top:8px" placeholder="Paste YouTube, Twitch, or Kick URL here...&#10;e.g. https://www.youtube.com/watch?v=... or https://youtube.com/live/...">${esc(d.links || "")}</textarea>
-        <div class="row" style="justify-content:space-between;align-items:center;margin-top:4px">
-          <div class="links-meta" id="linkmeta"></div>
-          <div id="type-detection-badge"></div>
-        </div>
+        <div class="links-meta" id="linkmeta"></div>
+        <span class="sp"></span>
+        <div id="type-detection-badge"></div>
+        <button class="btn pri" id="go">Start clipping</button>
       </div>
+    </div>
+    <div class="composer-hint" id="gohint"></div>
+
+    <details class="options" ${d.optsOpen ? "open" : ""} id="opts">
+      <summary>Options</summary>
       <div class="formgrid">
         <div class="col">
           <span class="lbl">Campaign</span>
           <select id="camp">
             <option value="">No campaign</option>
-            ${S.campaigns.map(c => `<option value="${esc(c.id)}" ${d.camp === c.id ? "selected" : ""}>${esc(c.name || c.id)}${c.streamer ? " · " + esc(c.streamer) : ""}</option>`).join("")}
+            ${S.campaigns.map(c => `<option value="${esc(c.id)}" ${d.camp === c.id ? "selected" : ""}>${esc(c.name || c.id)}${c.streamer ? " (" + esc(c.streamer) + ")" : ""}</option>`).join("")}
           </select>
         </div>
         <div class="col">
@@ -241,84 +238,71 @@ async function renderNew() {
             ${sys.presets.map(p => `<option ${d.preset === p ? "selected" : ""}>${esc(p)}</option>`).join("")}
           </select>
         </div>
+        <div class="col" style="grid-column:1/-1;display:none" id="rules-wrap">
+          <span class="lbl">Campaign rules</span>
+          <div id="rules" class="rules">Pick a campaign to see its rules here.</div>
+        </div>
         <div class="col">
-          <span class="lbl">How many clips (Max target)</span>
+          <span class="lbl">How many clips</span>
           <div class="row" style="gap:8px;align-items:center">
             <div class="seg acc" id="count">
               ${["Auto", "3", "5", "8"].map(v => `<button data-v="${v}" class="${d.count === v ? "on" : ""}">${v}</button>`).join("")}
               <button data-v="custom" class="${(!["Auto", "3", "5", "8"].includes(d.count)) ? "on" : ""}">Custom</button>
             </div>
-            <div class="count-input-wrap" id="custom-count-wrap" style="${d.count === 'Auto' ? 'opacity:0.45' : ''}">
-              <span class="muted small">Max:</span>
+            <div class="count-input-wrap" id="custom-count-wrap" style="${d.count === 'Auto' ? 'display:none' : ''}">
+              <span class="muted small">Up to</span>
               <input type="number" id="count-num" min="1" max="100" placeholder="5" value="${d.count === 'Auto' ? '5' : esc(d.count)}">
             </div>
           </div>
-          <span class="muted small" style="margin-top:2px">Auto lets AI select all viral peaks. Or set the max clips you expect (safe: won't force filler if fewer moments exist).</span>
+          <span class="muted small">Auto keeps every good moment it finds. A number is a ceiling, never a target: it won't pad with weak clips.</span>
         </div>
         <div class="col">
           <span class="lbl">Sensitivity</span>
           <div class="seg acc" id="sens">
-            ${[["2.5", "Picky (Speed / Loud)"], ["2.0", "Normal"], ["1.5", "Loose"]].map(([v, l]) => `<button data-v="${v}" class="${(d.sens || "2.0") === v ? "on" : ""}">${l}</button>`).join("")}
+            ${[["2.5", "Picky"], ["2.0", "Normal"], ["1.5", "Loose"]].map(([v, l]) => `<button data-v="${v}" class="${(d.sens || "2.0") === v ? "on" : ""}">${l}</button>`).join("")}
           </div>
+          <span class="muted small">Picky suits loud streamers like Speed.</span>
         </div>
         <div class="col" style="grid-column:1/-1">
-          <span class="lbl">Stream layout</span>
+          <span class="lbl">Layout</span>
           <div class="seg acc" id="ltype">
-            ${[["auto", "Auto-detect"], ["split", "Game + facecam"], ["gameplay", "Framed (one picture)"], ["irl", "Follow person"], ["face", "Face crop"]].map(([v, l]) => `<button data-v="${v}" class="${(d.ltype || "auto") === v ? "on" : ""}">${l}</button>`).join("")}
+            ${[["auto", "Auto"], ["split", "Cam + game"], ["gameplay", "Full frame"], ["irl", "Follow person"], ["face", "Cam only"]].map(([v, l]) => `<button data-v="${v}" class="${(d.ltype || "auto") === v ? "on" : ""}">${l}</button>`).join("")}
           </div>
-          <span class="muted small">Auto checks every moment: facecam gets split crop, multi-cams get duo, full game gets framed with ambient background blur.</span>
+          <span class="muted small">Auto picks per clip: a facecam gets cam + game, two cams side by side, no cam gets the full frame.</span>
         </div>
         <div class="col">
           <span class="lbl">Video quality</span>
           <select id="quality">
-            <option value="1080p" ${(d.quality || "1080p") === "1080p" ? "selected" : ""}>1080p (Source quality)</option>
-            <option value="720p" ${d.quality === "720p" ? "selected" : ""}>720p (Data saver · 75% faster)</option>
-            <option value="480p" ${d.quality === "480p" ? "selected" : ""}>480p (Ultra saver)</option>
+            <option value="1080p" ${(d.quality || "1080p") === "1080p" ? "selected" : ""}>1080p (best)</option>
+            <option value="720p" ${d.quality === "720p" ? "selected" : ""}>720p (less data, faster)</option>
+            <option value="480p" ${d.quality === "480p" ? "selected" : ""}>480p (least data)</option>
           </select>
         </div>
         <div class="col">
-          <span class="lbl">Options</span>
-          <label class="row small"><span class="switch"><input type="checkbox" id="cpu" ${d.cpu ? "checked" : ""}><span></span></span>CPU only (if GPU is busy)</label>
+          <span class="lbl">If the GPU is busy</span>
+          <label class="row small"><span class="switch"><input type="checkbox" id="cpu" ${d.cpu ? "checked" : ""}><span></span></span>Use the CPU only</label>
         </div>
       </div>
-      <div class="row" style="margin-top:6px">
-        <button class="btn pri big" id="go">Start clipping →</button>
-        <span class="muted small" id="gohint"></span>
-      </div>
-    </div>
-    <div class="col" style="gap:14px">
-      <div class="card">
-        <span class="lbl">Campaign rules</span>
-        <div id="rules" class="rules" style="margin-top:8px">Pick a campaign to see its rules here.</div>
-      </div>
-      <div class="card small muted">
-        <span class="lbl">How CLIP AUTO runs</span>
-        <ol style="padding-left:18px;margin-top:8px;line-height:1.9">
-          <li>Detects whether you passed a VOD or live stream automatically.</li>
-          <li>For videos: downloads audio first, transcribes on RTX GPU, builds hype curve.</li>
-          <li>For live streams: auto-buffers in real-time, analyzes live hype spikes, and clips virals as they happen.</li>
-          <li>AI judge scores moments (Hook, Flow, Emotion, Standalone) and writes punchy titles.</li>
-          <li>All finished clips appear directly in <b style="color:var(--tx)">Clips</b> grouped by video/stream!</li>
-        </ol>
-      </div>
-    </div>
+    </details>
   </div>`;
+  const optsEl = $("#opts");
+  if (optsEl) optsEl.ontoggle = () => { d.optsOpen = optsEl.open; try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch (e) { /* ignore */ } };
 
   const links = $("#links"), meta = $("#linkmeta"), badge = $("#type-detection-badge");
   const upd = () => {
     const ls = links.value.split("\n").map(s => s.trim()).filter(Boolean);
     const firstUrl = ls[0] || "";
-    meta.innerHTML = ls.map(l => `<span class="chip ${platformOf(l) === "Link" ? "warn" : "ac"}">${platformOf(l)}</span>`).join("") || '<span class="muted small">No link pasted yet</span>';
+    meta.innerHTML = ls.map(l => `<span class="chip ${platformOf(l) === "Link" ? "warn" : ""}">${platformOf(l)}</span>`).join("");
     const detectedType = detectSourceType(firstUrl, d.srctype);
     if (!firstUrl) {
       badge.innerHTML = '';
-      $("#go").textContent = "Start clipping →";
+      $("#go").textContent = "Start clipping";
     } else if (detectedType === "live") {
-      badge.innerHTML = '<span class="chip hot" style="font-weight:700">Detected: Live Stream</span>';
-      $("#go").textContent = "● Start Live Watching →";
+      badge.innerHTML = '<span class="muted small">Live stream</span>';
+      $("#go").textContent = "Start live watching";
     } else {
-      badge.innerHTML = '<span class="chip ac" style="font-weight:700">Detected: Video / VOD</span>';
-      $("#go").textContent = ls.length > 1 ? `Start ${ls.length} runs →` : "Start clipping →";
+      badge.innerHTML = '<span class="muted small">Video</span>';
+      $("#go").textContent = ls.length > 1 ? `Start ${ls.length} runs` : "Start clipping";
     }
     d.links = links.value;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
@@ -341,15 +325,15 @@ async function renderNew() {
     const v = b.dataset.v;
     if (v === "Auto") {
       d.count = "Auto";
-      countWrap.style.opacity = "0.45";
+      countWrap.style.display = "none";
     } else if (v === "custom") {
       d.count = countNum.value || "5";
-      countWrap.style.opacity = "1";
+      countWrap.style.display = "";
       countNum.focus();
     } else {
       d.count = v;
       countNum.value = v;
-      countWrap.style.opacity = "1";
+      countWrap.style.display = "";
     }
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
   });
@@ -358,7 +342,7 @@ async function renderNew() {
     $$("#count button").forEach(x => x.classList.remove("on"));
     const custBtn = $("#count button[data-v='custom']");
     if (custBtn) custBtn.classList.add("on");
-    countWrap.style.opacity = "1";
+    countWrap.style.display = "";
     const val = parseInt(countNum.value, 10);
     d.count = isNaN(val) || val <= 0 ? "5" : String(val);
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
@@ -368,6 +352,7 @@ async function renderNew() {
     const c = S.campaigns.find(x => x.id === $("#camp").value); d.camp = $("#camp").value;
     try { localStorage.setItem("clip_draft", JSON.stringify(d)); } catch(e){}
     const acc = c && c.assigned_account_id ? S.accounts.find(a => a.id === c.assigned_account_id) : null;
+    const rw = $("#rules-wrap"); if (rw) rw.style.display = c ? "" : "none";
     $("#rules").innerHTML = c ? `<b style="color:var(--tx)">${esc(c.name)}</b>${c.streamer ? " · " + esc(c.streamer) : ""}\n${acc ? "Assigned Account: " + esc(acc.name) + "\n" : ""}Length: ${c.min_clip_length || 15}–${c.max_clip_length || 180}s\nPlatforms: ${esc((c.allowed_upload_platforms || []).join(", ") || "any")}\nHashtags: ${esc((c.required_hashtags || []).join(" ") || "none")}\n${c.required_disclosure ? "Disclosure: " + esc(c.required_disclosure) + "\n" : ""}${c.rules_note ? "\n" + esc(c.rules_note) : ""}` : "Pick a campaign to see its rules here.";
   };
   $("#camp").onchange = showRules; showRules();
@@ -473,7 +458,7 @@ function renderLiveSessionCard(s) {
     </div>
     <div class="row" style="justify-content:space-between;align-items:center;background:var(--s2);padding:7px 12px;border-radius:var(--r2);font-size:12px">
       <div class="row" style="gap:8px;align-items:center;flex:1;overflow:hidden">
-        <span style="color:var(--ac);font-weight:700">● LIVE ENGINE:</span>
+        <span style="color:var(--ac);font-weight:700">LIVE ENGINE:</span>
         <span class="live-activity-msg" style="color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(activity)}</span>
       </div>
       ${events.length ? `<button class="btn sm ghost" data-ev-tog="${s.id}" style="padding:2px 8px;font-size:11px">Activity Log (${events.length}) ▾</button>` : ''}
@@ -3682,7 +3667,7 @@ async function renderLive(full = true, liveData = null) {
       case 'analyzing': return '<span class="chip blue">ANALYZING HYPE</span>';
       case 'buffering': return '<span class="chip warn">BUFFERING</span>';
       case 'catching_up': return '<span class="chip blue">⏩ CATCHING UP</span>';
-      default: return '<span class="chip ok">● LIVE LISTENING</span>';
+      default: return '<span class="chip ok">LIVE LISTENING</span>';
     }
   };
 
@@ -3780,7 +3765,7 @@ async function renderLive(full = true, liveData = null) {
       ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(145,71,255,0.18);color:#bf94ff;border:1px solid rgba(145,71,255,0.3)">${esc(streamerLabel)}</span>`
       : isYt
       ? `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,0,0,0.15);color:#ff6b6b;border:1px solid rgba(255,0,0,0.3)">YouTube</span>`
-      : `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.08);color:var(--tx)">● Live</span>`;
+      : `<span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.08);color:var(--tx)">Live</span>`;
 
     const timeDisplay = c.formatted_time || c.timestamp || "";
 
@@ -4188,7 +4173,7 @@ async function renderLive(full = true, liveData = null) {
     <div class="row" style="gap:10px">
       <input type="text" id="lurl" placeholder="https://www.youtube.com/live/... or https://twitch.tv/..." style="flex:2;min-width:260px">
       <select id="lcamp" style="flex:1;min-width:160px"><option value="">No campaign</option>${camps.map(c => `<option value="${esc(c.id)}">${esc(c.name || c.id)}</option>`).join("")}</select>
-      <button class="btn pri" id="lgo">● Start watching</button>
+      <button class="btn pri" id="lgo">Start watching</button>
     </div>
     <div class="row" style="gap:14px;align-items:center;flex-wrap:wrap">
       <span class="lbl" style="margin:0">Bandwidth Mode:</span>
@@ -4438,7 +4423,7 @@ function bountyAddForm(accounts) {
       <div class="col"><span class="lbl">Status</span>
         <select id="b-status">
           <option value="HOT">HOT (Active / High Reward)</option>
-          <option value="ACTIVE">● ACTIVE (Open)</option>
+          <option value="ACTIVE">ACTIVE (Open)</option>
         </select>
       </div>
       <div class="col"><span class="lbl">Source Stream Platform</span>
@@ -4478,7 +4463,7 @@ function bountyCardHtml(b, accounts) {
     <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap">
       <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
         <span class="chip ${b.source === "discord" ? "acc" : "ok"}">${esc(b.source_name || b.source)}</span>
-        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">HOT</span>' : '<span class="chip ok">● ACTIVE</span>'}
+        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">HOT</span>' : '<span class="chip ok">Active</span>'}
         ${b.is_imported ? '<span class="chip ac" title="Imported as local campaign preset">Campaign Ready</span>' : ""}
       </div>
       ${isCustom || b.example ? `<button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>` : ""}
