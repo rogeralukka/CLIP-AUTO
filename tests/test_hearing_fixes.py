@@ -227,3 +227,74 @@ def test_other_streamers_main_voice_is_streamer_not_guest(tmp_path):
     embs = {"S0": _unit(rng.standard_normal(192)), "S1": _unit(rng.standard_normal(192))}
     got = identify_speakers(turns, embs, gallery_dir=str(gal))
     assert got == {"S0": "STREAMER", "S1": "VOICE_A"}
+
+
+def test_short_spans_assigned_to_neighbors_or_unsure():
+    pytest.importorskip("torch")
+    from clipper.hearing.diarization import assign_short_spans_to_neighbors
+    clustered = [
+        SpeakerTurn(10.0, 15.0, "S0"),
+        SpeakerTurn(16.0, 20.0, "S0"),
+        SpeakerTurn(21.0, 25.0, "S1"),
+    ]
+    shorts = [
+        (15.2, 15.8),  # between S0 and S0 -> S0
+        (20.2, 20.8),  # gap 0.2s < 0.5s to S0 and S1 -> S0 (closer/tie -> prev)
+        (30.0, 30.8),  # gap 5.0s >= 0.5s -> UNSURE
+    ]
+    out = assign_short_spans_to_neighbors(clustered, shorts)
+    by_start = {t.start: t.speaker for t in out}
+    assert by_start[15.2] == "S0"
+    assert by_start[20.2] == "S0"
+    assert by_start[30.0] == "UNSURE"
+
+
+def test_word_split_absorbs_tiny_pieces_and_clamps_long_words():
+    pytest.importorskip("torch")
+    from clipper.hearing.transcribe import _align_segment_words
+    turns = [
+        SpeakerTurn(0.0, 2.0, "VOICE_A"),
+        SpeakerTurn(2.0, 2.3, "SPEED"),     # tiny 1-word dip inside segment
+        SpeakerTurn(2.3, 5.0, "VOICE_A"),
+    ]
+    raw_words = [
+        (0.1, 0.5, " Can"), (0.5, 1.0, " you"), (1.0, 1.8, " handle"),
+        (2.05, 2.25, " this"),  # tiny piece (<1s and <3 words)
+        (2.4, 3.0, " right"), (3.0, 4.0, " now"), (4.0, 4.8, " please?"),
+    ]
+    utts = _align_segment_words(raw_words, turns)
+    assert len(utts) == 1
+    assert utts[0].speaker == "VOICE_A"
+    assert utts[0].text == "Can you handle this right now please?"
+
+    # Word > 2.0s is clamped, and >2s internal gap splits cleanly
+    glitched = [
+        (10.0, 10.4, " Bro,"),
+        (25.0, 25.4, " I'm"), (25.4, 25.7, " just"), (25.7, 45.0, " playing"),
+    ]
+    utts2 = _align_segment_words(glitched, [SpeakerTurn(9.0, 50.0, "SPEED")])
+    assert len(utts2) == 2
+    assert all((u.end - u.start) <= 12.0 for u in utts2)
+    assert (utts2[1].end - utts2[1].start) <= 3.0
+
+
+def test_emotion_hidden_on_short_utterances():
+    u_short = U(0.0, 0.4, "SPEED", "you", emotion="angry", emotion_prob=0.95,
+                loudness_vs_normal_db=6.0, pitch_vs_normal_st=4.0)
+    u_long = U(1.0, 3.0, "SPEED", "what are you doing", emotion="angry", emotion_prob=0.95,
+               loudness_vs_normal_db=6.0, pitch_vs_normal_st=4.0)
+    calibrate_emotions([u_short, u_long], min_dur_s=1.0, min_words=3)
+    assert u_short.emotion_confident is False
+    assert u_long.emotion_confident is True
+
+
+def test_voice_confidence_and_unknown_tag_formatting():
+    u_speed = U(0.0, 2.0, "SPEED", "W chat", live_media="live",
+                live_media_confidence="voice", raw_sound_live_media="live")
+    u_other = U(3.0, 5.0, "VOICE_A", "Hey", live_media="unknown",
+                live_media_confidence="none", raw_sound_live_media="media")
+    assert "[live, voice]" in u_speed.format_line()
+    assert "[live?]" not in u_speed.format_line()
+    assert "[?]" in u_other.format_line()
+    assert "media" not in u_other.format_line()
+    assert u_other.to_dict()["raw_sound_live_media"] == "media"

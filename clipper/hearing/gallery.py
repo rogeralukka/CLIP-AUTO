@@ -121,14 +121,15 @@ def identify_speakers(
     gallery_dir: str = VOICES_DIR,
     margin: Optional[float] = None,
     auto_enroll: bool = False,
+    matched_gallery_speakers: Optional[set] = None,
 ) -> Dict[str, str]:
-    """Match clustered speakers to the voice gallery or assign stable GUEST/GAME labels.
+    """Match clustered speakers to the voice gallery or assign stable VOICE/GAME labels.
 
-    - Several raw clusters may match the same gallery voice (one person split by
-      the clusterer); they all get that name.
-    - The streamer is only written into the gallery when `auto_enroll` is set
-      (the caller knows whose stream this is). Otherwise the biggest unknown live
-      voice is called STREAMER, so a MrBeast video can never be saved as "SPEED".
+    - Preserves 'UNSURE' labels assigned to isolated short spans.
+    - Matches big clusters (>= 10s) against the gallery with (threshold, margin).
+    - Re-checks tiny clusters (< 10s) against both the gallery and big clusters
+      using cosine >= 0.30, joining the nearest match unless distinct (< 0.30).
+    - Records resolved names that came from the gallery in `matched_gallery_speakers`.
 
     Returns mapping: {raw_speaker_id: resolved_name}.
     """
@@ -142,7 +143,6 @@ def identify_speakers(
     durations: Dict[str, float] = {}
     for t in turns:
         durations[t.speaker] = durations.get(t.speaker, 0.0) + (t.end - t.start)
-    sorted_speakers = sorted(durations.keys(), key=lambda s: durations[s], reverse=True)
 
     def mostly_media(spk: str) -> bool:
         spk_turns = [t for t in turns if t.speaker == spk]
@@ -150,24 +150,41 @@ def identify_speakers(
         return bool(spk_turns) and media > len(spk_turns) * 0.5
 
     resolved: Dict[str, str] = {}
+    if "UNSURE" in durations:
+        resolved["UNSURE"] = "UNSURE"
+
+    real_speakers = [s for s in sorted(durations.keys(), key=lambda s: durations[s], reverse=True) if s != "UNSURE"]
+    big_speakers = [s for s in real_speakers if durations[s] >= 10.0]
+    small_speakers = [s for s in real_speakers if durations[s] < 10.0]
+
+    # If all speakers in a tiny synthetic test clip are < 10s, treat them normally
+    if not big_speakers:
+        big_speakers = real_speakers
+        small_speakers = []
+
     guest_idx = 0
     game_idx = 1
     streamer_named = False
+    big_embs: Dict[str, np.ndarray] = {}
 
-    for spk in sorted_speakers:
-        name, score = match_gallery(speaker_embeddings.get(spk), gallery, threshold, margin)
+    for spk in big_speakers:
+        emb = speaker_embeddings.get(spk)
+        name, score = match_gallery(emb, gallery, threshold, margin)
         if name:
             final_name = name
             streamer_named = streamer_named or name == default_streamer
+            if matched_gallery_speakers is not None:
+                matched_gallery_speakers.add(final_name)
         elif mostly_media(spk):
             final_name = f"GAME_VOICE_{game_idx}"
             game_idx += 1
-        elif not streamer_named and spk in speaker_embeddings:
-            # biggest live voice, and no gallery voice was recognised as the streamer
+        elif not streamer_named and emb is not None:
             if auto_enroll and default_streamer not in gallery:
-                enroll_streamer_if_missing(default_streamer, speaker_embeddings[spk], gallery_dir)
-                gallery[default_streamer] = speaker_embeddings[spk] / max(np.linalg.norm(speaker_embeddings[spk]), 1e-6)
+                enroll_streamer_if_missing(default_streamer, emb, gallery_dir)
+                gallery[default_streamer] = emb / max(np.linalg.norm(emb), 1e-6)
                 final_name = default_streamer
+                if matched_gallery_speakers is not None:
+                    matched_gallery_speakers.add(final_name)
             else:
                 final_name = "STREAMER"
             streamer_named = True
@@ -178,13 +195,59 @@ def identify_speakers(
         if final_name in user_names:
             final_name = user_names[final_name]
         resolved[spk] = final_name
+        if emb is not None:
+            n = np.linalg.norm(emb)
+            if n > 1e-6:
+                big_embs[spk] = emb / n
         logger.debug(f"{spk}: {final_name} (best gallery score {score:.2f})")
+
+    # Re-check every cluster < 10s against gallery and against big clusters (>= 0.30)
+    small_join_threshold = 0.30
+    for spk in small_speakers:
+        emb = speaker_embeddings.get(spk)
+        final_name = None
+        best_sim = -1.0
+
+        if emb is not None and np.linalg.norm(emb) > 1e-6:
+            u_emb = emb / np.linalg.norm(emb)
+            # Check gallery at >= 0.30 (with margin if multiple gallery profiles)
+            gal_name, gal_score = match_gallery(u_emb, gallery, small_join_threshold, margin)
+            # Check big clusters at >= 0.30
+            best_big_spk, best_big_sim = None, -1.0
+            for b_spk, b_emb in big_embs.items():
+                sim = float(np.dot(u_emb, b_emb))
+                if sim > best_big_sim:
+                    best_big_sim = sim
+                    best_big_spk = b_spk
+
+            if gal_name and gal_score >= best_big_sim:
+                final_name = gal_name
+                best_sim = gal_score
+                if matched_gallery_speakers is not None:
+                    matched_gallery_speakers.add(final_name)
+            elif best_big_spk is not None and best_big_sim >= small_join_threshold:
+                final_name = resolved[best_big_spk]
+                best_sim = best_big_sim
+                if matched_gallery_speakers is not None and final_name in matched_gallery_speakers:
+                    matched_gallery_speakers.add(final_name)
+
+        if final_name is None:
+            if mostly_media(spk):
+                final_name = f"GAME_VOICE_{game_idx}"
+                game_idx += 1
+            else:
+                final_name = f"VOICE_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"VOICE_{guest_idx + 1}"
+                guest_idx += 1
+
+        if final_name in user_names:
+            final_name = user_names[final_name]
+        resolved[spk] = final_name
+        logger.debug(f"{spk} (<10s): {final_name} (best join sim {best_sim:.2f})")
 
     for t in turns:
         if t.speaker in resolved:
             t.speaker = resolved[t.speaker]
         else:
-            # Any unmapped speaker (e.g. SPEAKER_0) gets resolved to a final name
             final_name = f"VOICE_{chr(ord('A') + guest_idx)}" if guest_idx < 26 else f"VOICE_{guest_idx + 1}"
             guest_idx += 1
             if final_name in user_names:

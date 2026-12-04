@@ -53,6 +53,7 @@ def main():
     parser.add_argument("--streamer", default=None,
                         help="Whose stream this is, e.g. SPEED. Matches/enrolls that voice in data/voices. Leave out for anyone else.")
     parser.add_argument("--llm-model", default=None, help="Preferred LLM model for narrative pass")
+    parser.add_argument("--fresh-stems", action="store_true", help="Re-run Demucs stem separation instead of reusing cache")
 
     args = parser.parse_args()
     if args.diarizer is None:
@@ -81,6 +82,7 @@ def main():
         config_diarizer=args.diarizer,
         preferred_llm_model=args.llm_model,
         streamer=args.streamer,
+        fresh_stems=args.fresh_stems,
     )
 
     print("\n" + "=" * 80)
@@ -108,6 +110,15 @@ def main():
             continue
         print(f"  {stage:<25}: GPU peak {_mb(v.get('gpu_peak_mb'))} | torch peak {_mb(v.get('torch_peak_mb'))}"
               f" | left after {_mb(v.get('after_reserved_mb'))}")
+
+    ns = summary.get("narrative_stats") or {}
+    if ns:
+        print(f"\nH8 Narrative LLM Stats: {ns.get('num_calls', 0)} calls in {ns.get('wall_seconds', 0):.2f}s "
+              f"(tokens: prompt={ns.get('total_prompt_tokens', 0)}, comp={ns.get('total_completion_tokens', 0)})")
+        for c in ns.get("calls", []):
+            print(f"  batch {c.get('batch')}: {c.get('start_s')}s-{c.get('end_s')}s ({c.get('num_utts')} utts) "
+                  f"| {c.get('provider')} | {c.get('latency_s')}s | tok={c.get('total_tokens')} "
+                  f"| retries={c.get('retries')}")
 
 
 if __name__ == "__main__":

@@ -128,8 +128,15 @@ def _diarize_ecapa_clustering(
     audio_path: str,
     speech_spans: List[Tuple[float, float]],
     device: str,
+    min_embed_s: float = 1.5,
 ) -> List[SpeakerTurn]:
-    """Execute SpeechBrain ECAPA-TDNN embedding + Agglomerative Clustering."""
+    """Execute SpeechBrain ECAPA-TDNN embedding + Agglomerative Clustering.
+
+    Point 1 fixes:
+    - Only embed and cluster spans >= 1.5s (shorter spans have noisy voice prints).
+    - Merge tiny clusters (<10s) into nearest big cluster at cosine >= 0.30.
+    - Assign shorter spans (<1.5s) to neighboring turns or UNSURE.
+    """
     if not speech_spans:
         return []
 
@@ -137,14 +144,22 @@ def _diarize_ecapa_clustering(
     extractor = ECAPAEfficiencyExtractor(device=device)
 
     try:
+        long_spans = [(s, e) for s, e in speech_spans if (e - s) >= min_embed_s]
+        short_spans = [(s, e) for s, e in speech_spans if 0.25 <= (e - s) < min_embed_s]
+
+        # Graceful fallback if a short synthetic test clip has no >= 1.5s spans
+        if not long_spans:
+            long_spans = [(s, e) for s, e in speech_spans if (e - s) >= 0.25]
+            short_spans = []
+
         embeddings = []
         valid_spans = []
 
-        for start, end in speech_spans:
+        for start, end in long_spans:
             s_idx = max(0, int(start * sr))
             e_idx = min(len(y), int(end * sr))
             seg = y[s_idx:e_idx]
-            if len(seg) < int(0.25 * sr):  # skip segments under 250ms
+            if len(seg) < int(0.25 * sr):
                 continue
             emb = extractor.extract_embedding(seg)
             embeddings.append(emb)
@@ -154,8 +169,6 @@ def _diarize_ecapa_clustering(
             return []
 
         X = np.stack(embeddings)
-        # Cluster embeddings: cosine distance threshold 0.35 (similarity >= 0.65)
-        # Or min 1 cluster, max min(10, len(X))
         n_samples = len(X)
         if n_samples == 1:
             labels = [0]
@@ -169,11 +182,11 @@ def _diarize_ecapa_clustering(
             labels = clustering.fit_predict(X)
 
         durs = [e - s for s, e in valid_spans]
-        labels = merge_tiny_clusters(X, list(labels), durs)
+        labels = merge_tiny_clusters(X, list(labels), durs, min_total_s=10.0, min_similarity=0.30)
 
-        turns: List[SpeakerTurn] = []
+        clustered_turns: List[SpeakerTurn] = []
         for (start, end), lbl in zip(valid_spans, labels):
-            turns.append(SpeakerTurn(
+            clustered_turns.append(SpeakerTurn(
                 start=start,
                 end=end,
                 speaker=f"SPEAKER_{lbl}",
@@ -181,6 +194,7 @@ def _diarize_ecapa_clustering(
                 evidence="ECAPA clustering"
             ))
 
+        turns = assign_short_spans_to_neighbors(clustered_turns, short_spans)
         _mark_messy_overlaps(turns)
         return turns
 
@@ -191,12 +205,68 @@ def _diarize_ecapa_clustering(
             torch.cuda.empty_cache()
 
 
+def assign_short_spans_to_neighbors(
+    clustered_turns: List[SpeakerTurn],
+    short_spans: List[Tuple[float, float]],
+    max_gap_s: float = 0.5,
+) -> List[SpeakerTurn]:
+    """Assign short speech spans (<1.5s) to neighboring turns without embedding them.
+
+    Rules:
+    - Same speaker on both sides -> that speaker;
+    - Else the closer side if gap < max_gap_s (0.5s);
+    - Else 'UNSURE'.
+    """
+    if not short_spans:
+        return sorted(clustered_turns, key=lambda t: t.start)
+
+    base = sorted(clustered_turns, key=lambda t: t.start)
+    short_turns: List[SpeakerTurn] = []
+
+    for s, e in short_spans:
+        prev_t = None
+        next_t = None
+        for t in base:
+            if t.start <= s:
+                prev_t = t
+            elif t.start > s and next_t is None:
+                next_t = t
+                break
+
+        prev_gap = max(0.0, s - prev_t.end) if prev_t is not None else float("inf")
+        next_gap = max(0.0, next_t.start - e) if next_t is not None else float("inf")
+
+        if prev_t is not None and next_t is not None and prev_t.speaker == next_t.speaker:
+            assigned = prev_t.speaker
+            ev = "short span bracketed by same speaker"
+        else:
+            if prev_gap <= next_gap and prev_gap < max_gap_s and prev_t is not None:
+                assigned = prev_t.speaker
+                ev = f"short span attached to prev (gap {prev_gap:.2f}s)"
+            elif next_gap < prev_gap and next_gap < max_gap_s and next_t is not None:
+                assigned = next_t.speaker
+                ev = f"short span attached to next (gap {next_gap:.2f}s)"
+            else:
+                assigned = "UNSURE"
+                ev = "short isolated span (<1.5s, gap >= 0.5s)"
+
+        short_turns.append(SpeakerTurn(
+            start=s,
+            end=e,
+            speaker=assigned,
+            live_media="live",
+            evidence=ev,
+        ))
+
+    return sorted(base + short_turns, key=lambda t: t.start)
+
+
 def merge_tiny_clusters(
     X: np.ndarray,
     labels: List[int],
     durations: List[float],
     min_total_s: float = 10.0,
-    min_similarity: float = 0.35,
+    min_similarity: float = 0.30,
 ) -> List[int]:
     """Fold clusters with under `min_total_s` of speech into the nearest big cluster.
 

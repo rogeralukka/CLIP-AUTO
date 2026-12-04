@@ -11,6 +11,7 @@ import re
 import json
 import time
 import logging
+import threading
 from typing import Optional, Dict, Any, List, Tuple
 import requests
 
@@ -29,6 +30,23 @@ logger = logging.getLogger("clipper.llm_cascade")
 _last_active_provider: str = "ollama"
 _last_latency_s: float = 0.0
 _provider_fail_counts: Dict[str, int] = {}
+_tls = threading.local()
+
+
+def _reset_tls_meta():
+    _tls.meta = {
+        "provider": None,
+        "latency_s": 0.0,
+        "retries": [],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+    }
+
+
+def get_last_call_meta() -> Dict[str, Any]:
+    """Return telemetry dict for the most recent call_llm_cascade on the current thread."""
+    return dict(getattr(_tls, "meta", {}) or {})
 
 
 def _get_api_key(name: str) -> str:
@@ -73,18 +91,50 @@ def clean_json_response(raw_text: str) -> str:
     return text.strip()
 
 
-def call_groq(prompt: str, system_prompt: Optional[str] = None, timeout: float = 12.0) -> Optional[str]:
-    """Tier 1: Blazing fast Groq Cloud inference (< 1.0s)."""
+def _record_meta(provider: str, usage: Dict[str, Any], latency_s: float) -> None:
+    meta = getattr(_tls, "meta", None)
+    if meta is None:
+        _reset_tls_meta()
+        meta = _tls.meta
+    meta["provider"] = provider
+    meta["latency_s"] = round(latency_s, 2)
+    meta["prompt_tokens"] = int(usage.get("prompt_tokens", 0) or 0)
+    meta["completion_tokens"] = int(usage.get("completion_tokens", 0) or 0)
+    meta["total_tokens"] = int(usage.get("total_tokens", meta["prompt_tokens"] + meta["completion_tokens"]) or 0)
+
+
+def _record_retry(event: str) -> None:
+    meta = getattr(_tls, "meta", None)
+    if meta is None:
+        _reset_tls_meta()
+        meta = _tls.meta
+    meta["retries"].append(event)
+
+
+def call_groq(prompt: str, system_prompt: Optional[str] = None, timeout: float = 25.0) -> Optional[str]:
+    """Tier 1: Blazing fast Groq Cloud inference."""
     api_key = _get_api_key("GROQ_API_KEY")
     if not api_key:
         return None
 
-    models = ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]
+    models = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
     sys_content = system_prompt or "You are a world-class viral video judge and hook writer for TikTok, YouTube Shorts, and Reels. Output strict, valid JSON only."
 
     for model in models:
         try:
             t0 = time.time()
+            req_body = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": sys_content},
+                    {"role": "user", "content": prompt}
+                ],
+                "response_format": {"type": "json_object"},
+                "temperature": 0.2,
+                "max_tokens": 2500
+            }
+            if "gpt-oss" in model:
+                req_body["reasoning_effort"] = "low"
             resp = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={
@@ -92,41 +142,37 @@ def call_groq(prompt: str, system_prompt: Optional[str] = None, timeout: float =
                     "Content-Type": "application/json",
                     "User-Agent": "CLIP_AUTO/2.0"
                 },
-                json={
-                    "model": model,
-                    "messages": [
-                        {"role": "system", "content": sys_content},
-                        {"role": "user", "content": prompt}
-                    ],
-                    "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
-                    "max_tokens": 4096
-                },
+                json=req_body,
                 timeout=timeout
             )
             if resp.status_code == 200:
                 res_data = resp.json()
                 content = res_data.get("choices", [{}])[0].get("message", {}).get("content", "")
                 if content:
-                    logger.info(f"Groq ({model}) answered in {time.time() - t0:.2f}s")
+                    lat = time.time() - t0
+                    _record_meta(f"groq:{model}", res_data.get("usage", {}), lat)
+                    logger.info(f"Groq ({model}) answered in {lat:.2f}s")
                     return clean_json_response(content)
             elif resp.status_code in (429, 503):
+                _record_retry(f"groq:{model} HTTP {resp.status_code}")
                 logger.warning(f"Groq ({model}) busy/rate-limited (HTTP {resp.status_code}). Cascading to next...")
             else:
+                _record_retry(f"groq:{model} HTTP {resp.status_code}")
                 logger.debug(f"Groq ({model}) returned {resp.status_code}: {resp.text[:100]}")
         except Exception as e:
+            _record_retry(f"groq:{model} exc: {type(e).__name__}")
             logger.debug(f"Groq ({model}) exception: {e}")
     return None
 
 
-def call_nvidia(prompt: str, system_prompt: Optional[str] = None, timeout: float = 20.0) -> Optional[str]:
+def call_nvidia(prompt: str, system_prompt: Optional[str] = None, timeout: float = 4.0) -> Optional[str]:
     """Tier 2: NVIDIA NIM (Nemotron 3.5 & High-IQ Cloud Reasoning)."""
     api_key = _get_api_key("NVIDIA_API_KEY")
-    if not api_key:
+    if not api_key or _provider_fail_counts.get("nvidia", 0) >= 2:
         return None
 
     # Tested and reliable models on integrate.api.nvidia.com
-    models = ["nvidia/nemotron-3.5-lightning-30b-a3b", "minimaxai/minimax-m3.1-flash", "google/gemma-4-31b-it"]
+    models = ["nvidia/nemotron-3.5-lightning-30b-a3b"]
     sys_content = system_prompt or "You are a master viral video editor and content strategist. Output strict, valid JSON only."
 
     for model in models:
@@ -151,32 +197,40 @@ def call_nvidia(prompt: str, system_prompt: Optional[str] = None, timeout: float
                 timeout=timeout
             )
             if resp.status_code == 200:
-                msg = resp.json().get("choices", [{}])[0].get("message", {})
+                res_data = resp.json()
+                msg = res_data.get("choices", [{}])[0].get("message", {})
                 content = msg.get("content")
                 if not content and msg.get("reasoning_content"):
-                    # Extract any JSON embedded inside reasoning
                     cleaned = clean_json_response(msg.get("reasoning_content"))
                     if cleaned and (cleaned.startswith("{") or cleaned.startswith("[")):
                         content = cleaned
                 if content:
-                    logger.info(f"NVIDIA ({model}) answered in {time.time() - t0:.2f}s")
+                    lat = time.time() - t0
+                    _record_meta(f"nvidia:{model}", res_data.get("usage", {}), lat)
+                    logger.info(f"NVIDIA ({model}) answered in {lat:.2f}s")
                     return clean_json_response(content)
             elif resp.status_code in (429, 503):
+                _provider_fail_counts["nvidia"] = _provider_fail_counts.get("nvidia", 0) + 1
+                _record_retry(f"nvidia:{model} HTTP {resp.status_code}")
                 logger.warning(f"NVIDIA ({model}) rate-limited (HTTP {resp.status_code}). Cascading to next...")
             else:
+                _provider_fail_counts["nvidia"] = _provider_fail_counts.get("nvidia", 0) + 1
+                _record_retry(f"nvidia:{model} HTTP {resp.status_code}")
                 logger.debug(f"NVIDIA ({model}) returned {resp.status_code}: {resp.text[:100]}")
         except Exception as e:
+            _provider_fail_counts["nvidia"] = _provider_fail_counts.get("nvidia", 0) + 1
+            _record_retry(f"nvidia:{model} exc: {type(e).__name__}")
             logger.debug(f"NVIDIA ({model}) exception: {e}")
     return None
 
 
-def call_gemini(prompt: str, system_prompt: Optional[str] = None, timeout: float = 15.0) -> Optional[str]:
+def call_gemini(prompt: str, system_prompt: Optional[str] = None, timeout: float = 6.0) -> Optional[str]:
     """Tier 3: Google Gemini (Deep Context & Slang Understanding)."""
     api_key = _get_api_key("GEMINI_API_KEY")
     if not api_key:
         return None
 
-    models = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-flash-lite-latest"]
+    models = ["gemini-flash-lite-latest", "gemini-flash-latest"]
     full_prompt = f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
 
     for model in models:
@@ -200,13 +254,27 @@ def call_gemini(prompt: str, system_prompt: Optional[str] = None, timeout: float
                 res_json = resp.json()
                 parts = res_json.get("candidates", [{}])[0].get("content", {}).get("parts", [])
                 if parts and "text" in parts[0]:
-                    logger.info(f"Gemini ({model}) answered in {time.time() - t0:.2f}s")
+                    lat = time.time() - t0
+                    um = res_json.get("usageMetadata", {}) or {}
+                    _record_meta(
+                        f"gemini:{model}",
+                        {
+                            "prompt_tokens": um.get("promptTokenCount", 0),
+                            "completion_tokens": um.get("candidatesTokenCount", 0),
+                            "total_tokens": um.get("totalTokenCount", 0),
+                        },
+                        lat,
+                    )
+                    logger.info(f"Gemini ({model}) answered in {lat:.2f}s")
                     return clean_json_response(parts[0]["text"])
             elif resp.status_code in (429, 503):
+                _record_retry(f"gemini:{model} HTTP {resp.status_code}")
                 logger.warning(f"Gemini ({model}) busy/quota (HTTP {resp.status_code}). Cascading...")
             else:
+                _record_retry(f"gemini:{model} HTTP {resp.status_code}")
                 logger.debug(f"Gemini ({model}) returned {resp.status_code}: {resp.text[:100]}")
         except Exception as e:
+            _record_retry(f"gemini:{model} exc: {type(e).__name__}")
             logger.debug(f"Gemini ({model}) exception: {e}")
     return None
 
@@ -227,15 +295,28 @@ def call_local_ollama(
             "stream": False,
             "format": "json",
             "think": False,
-            "keep_alive": "-1",
-            "options": {"temperature": 0.2, "num_ctx": 4096}
+            "keep_alive": -1,
+            "options": {"temperature": 0.2, "num_ctx": 8192}
         }
         resp = requests.post(url, json=payload, timeout=timeout)
         if resp.status_code == 200:
             res_json = resp.json()
-            logger.info(f"Local Ollama ({model}) answered in {time.time() - t0:.2f}s")
+            lat = time.time() - t0
+            _record_meta(
+                f"ollama:{model}",
+                {
+                    "prompt_tokens": res_json.get("prompt_eval_count", 0),
+                    "completion_tokens": res_json.get("eval_count", 0),
+                },
+                lat,
+            )
+            logger.info(f"Local Ollama ({model}) answered in {lat:.2f}s")
             return clean_json_response(res_json.get("response", ""))
+        else:
+            _record_retry(f"ollama:{model} HTTP {resp.status_code}")
+            logger.warning(f"Local Ollama ({model}) returned HTTP {resp.status_code}: {resp.text[:150]}")
     except Exception as e:
+        _record_retry(f"ollama:{model} exc: {type(e).__name__}")
         logger.warning(f"Local Ollama inference failed: {e}")
     return None
 
@@ -254,6 +335,7 @@ def call_llm_cascade(
     automatic failover so inference never stalls.
     """
     global _last_active_provider, _last_latency_s
+    _reset_tls_meta()
 
     # Determine user preference
     pref = preferred_model
@@ -269,15 +351,15 @@ def call_llm_cascade(
     def run_groq():
         if _get_api_key("GROQ_API_KEY"):
             t0 = time.time()
-            res = call_groq(prompt, system_prompt=system_prompt, timeout=12.0)
+            res = call_groq(prompt, system_prompt=system_prompt, timeout=25.0)
             if res:
-                return res, "groq (qwen 27b)", round(time.time() - t0, 2)
+                return res, "groq (gpt-oss-120b)", round(time.time() - t0, 2)
         return None, None, 0.0
 
     def run_nvidia():
         if _get_api_key("NVIDIA_API_KEY"):
             t0 = time.time()
-            res = call_nvidia(prompt, system_prompt=system_prompt, timeout=20.0)
+            res = call_nvidia(prompt, system_prompt=system_prompt, timeout=6.0)
             if res:
                 return res, "nvidia (nemotron)", round(time.time() - t0, 2)
         return None, None, 0.0
@@ -285,7 +367,7 @@ def call_llm_cascade(
     def run_gemini():
         if _get_api_key("GEMINI_API_KEY"):
             t0 = time.time()
-            res = call_gemini(prompt, system_prompt=system_prompt, timeout=15.0)
+            res = call_gemini(prompt, system_prompt=system_prompt, timeout=8.0)
             if res:
                 return res, "gemini (flash)", round(time.time() - t0, 2)
         return None, None, 0.0

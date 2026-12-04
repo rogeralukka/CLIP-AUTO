@@ -39,10 +39,11 @@ class SpeakerTurn:
     evidence: str = ""
     is_messy_overlap: bool = False
     # H5 is an uncalibrated sound heuristic: "low" unless the sight layer confirms
-    live_media_confidence: str = "low"  # "none" | "low" | "high"
+    live_media_confidence: str = "low"  # "none" | "low" | "voice" | "high"
+    raw_sound_live_media: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d = {
             "type": "turn",
             "start": round(self.start, 2),
             "end": round(self.end, 2),
@@ -52,6 +53,9 @@ class SpeakerTurn:
             "live_media_confidence": self.live_media_confidence,
             "is_messy_overlap": self.is_messy_overlap,
         }
+        if self.raw_sound_live_media is not None:
+            d["raw_sound_live_media"] = self.raw_sound_live_media
+        return d
 
 
 @dataclass
@@ -72,6 +76,7 @@ class Utterance:
     language: str = "en"
     music_context: Optional[str] = None
     live_media_confidence: str = "low"
+    raw_sound_live_media: Optional[str] = None
     # raw model guess is kept in `emotion`; this says whether it is worth showing
     # (unusual for this speaker AND the voice itself changed)
     emotion_confident: bool = True
@@ -96,6 +101,8 @@ class Utterance:
             "prosody_summary": self.prosody_summary,
             "language": self.language,
         }
+        if self.raw_sound_live_media is not None:
+            d["raw_sound_live_media"] = self.raw_sound_live_media
         if self.music_context:
             d["music_context"] = self.music_context
         return d
@@ -106,9 +113,11 @@ class Utterance:
         """
         ts = format_timestamp(self.start)
         tag = "[live, mic]" if self.live_media == "live" else "[media]"
-        if self.live_media_confidence == "low":
+        if self.live_media_confidence == "voice":
+            tag = "[live, voice]" if self.live_media == "live" else "[?]"
+        elif self.live_media_confidence == "low":
             tag = "[live?]" if self.live_media == "live" else "[media?]"
-        elif self.live_media_confidence == "none":
+        elif self.live_media_confidence == "none" or self.live_media == "unknown":
             tag = "[?]"
         how_parts = []
         if self.emotion and self.emotion_confident and self.emotion != "neutral":

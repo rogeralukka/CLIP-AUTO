@@ -24,6 +24,7 @@ def separate_stems(
     output_dir: str,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     chunk_len_s: float = 300.0,  # 5-minute chunks for VRAM safety
+    force: bool = False,
 ) -> Tuple[str, str]:
     """Separate audio into vocals.wav and no_vocals.wav using Demucs htdemucs.
     
@@ -33,8 +34,8 @@ def separate_stems(
     vocals_path = os.path.join(output_dir, "vocals.wav")
     no_vocals_path = os.path.join(output_dir, "no_vocals.wav")
 
-    # If already cached, reuse
-    if os.path.isfile(vocals_path) and os.path.isfile(no_vocals_path):
+    # If already cached, reuse unless force=True
+    if not force and os.path.isfile(vocals_path) and os.path.isfile(no_vocals_path):
         logger.info(f"Using cached stems from {output_dir}")
         return vocals_path, no_vocals_path
 

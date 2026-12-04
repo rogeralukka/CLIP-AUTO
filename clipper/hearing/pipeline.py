@@ -26,7 +26,7 @@ from .stems import separate_stems
 from .vad import get_speech_intervals
 from .tagger import tag_audio_events
 from .music import classify_music_moods
-from .diarization import diarize_audio, ECAPAEfficiencyExtractor
+from .diarization import diarize_audio, ECAPAEfficiencyExtractor, assign_short_spans_to_neighbors
 from .gallery import identify_speakers
 from .media_classifier import classify_live_vs_media
 from .transcribe import transcribe_and_align
@@ -139,6 +139,7 @@ def run_hearing_pipeline(
     config_diarizer: str = "auto",
     preferred_llm_model: Optional[str] = None,
     streamer: Optional[str] = None,
+    fresh_stems: bool = False,
 ) -> Dict[str, Any]:
     """Execute complete Hearing Engine (H1-H8) sequentially over input audio.
 
@@ -197,8 +198,12 @@ def run_hearing_pipeline(
 
     # 1. H1 Stem Separation (htdemucs)
     stems_dir = os.path.join(output_dir, "stems")
-    stems = stage("H1: Demucs Stems", lambda: separate_stems(active_audio_path, stems_dir),
-                  skip=(mode != "heavy"))
+    if fresh_stems:
+        stems = stage("H1: Demucs Stems", lambda: separate_stems(active_audio_path, stems_dir, force=True),
+                      skip=(mode != "heavy"))
+    else:
+        stems = stage("H1: Demucs Stems", lambda: separate_stems(active_audio_path, stems_dir),
+                      skip=(mode != "heavy"))
     if stems:
         vocals_wav, no_vocals_wav = stems
         have_stems = True
@@ -223,38 +228,68 @@ def run_hearing_pipeline(
         config_diarizer=config_diarizer,
     ))
 
-    # 6. H5 Live Person vs Media Voice. Runs BEFORE naming, because naming uses it
-    #    to tell a game character (GAME_VOICE_n) from a guest (GUEST_x).
+    # 6. H5 Live Person vs Media Voice. Runs BEFORE naming; raw sound guess is preserved
+    #    in raw_sound_live_media (JSON only) before gallery-backed override (Point 7).
     y_voc, sr_voc = librosa.load(vocals_wav, sr=16000, mono=True)
     y_no_voc = librosa.load(no_vocals_wav, sr=16000, mono=True)[0] if have_stems else y_voc
     stage("H5: Live vs Media", lambda: classify_live_vs_media(
         turns, y_voc, y_no_voc, sr=16000, stems_available=have_stems))
+    for t in turns:
+        t.raw_sound_live_media = t.live_media if have_stems else "none"
 
     # 7. H4 Voice Gallery & Streamer Identification
+    matched_gallery: set = set()
+
     def _voice_gallery():
         extractor = ECAPAEfficiencyExtractor()
         speaker_embeddings: Dict[str, np.ndarray] = {}
         try:
             for spk in set(t.speaker for t in turns):
-                # up to 5 longest turns for a stable voice print
-                spk_turns = sorted((t for t in turns if t.speaker == spk),
-                                   key=lambda t: t.end - t.start, reverse=True)[:5]
+                if spk == "UNSURE":
+                    continue
+                # Mean of all >=1.5s spans (fallback to >=0.3s if none >=1.5s)
+                long_turns = [t for t in turns if t.speaker == spk and (t.end - t.start) >= 1.5]
+                use_turns = long_turns if long_turns else [t for t in turns if t.speaker == spk and (t.end - t.start) >= 0.3]
                 embs = []
-                for t in spk_turns:
+                for t in use_turns:
                     s_i, e_i = int(t.start * sr_voc), int(t.end * sr_voc)
-                    if e_i - s_i > int(0.3 * sr_voc):
+                    if e_i - s_i >= int(0.3 * sr_voc):
                         embs.append(extractor.extract_embedding(y_voc[s_i:e_i]))
                 if embs:
                     mean_emb = np.mean(embs, axis=0)
                     speaker_embeddings[spk] = mean_emb / max(np.linalg.norm(mean_emb), 1e-6)
         finally:
             del extractor
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         return identify_speakers(
             turns, speaker_embeddings,
             default_streamer=(streamer or "SPEED").upper(),
             auto_enroll=bool(streamer),
+            matched_gallery_speakers=matched_gallery,
         )
     stage("H4: Voice Gallery", _voice_gallery)
+
+    # Re-resolve any remaining 'UNSURE' turns against merged/named neighbor turns
+    resolved_turns = [t for t in turns if t.speaker != "UNSURE"]
+    unsure_spans = [(t.start, t.end) for t in turns if t.speaker == "UNSURE"]
+    if resolved_turns and unsure_spans:
+        turns = assign_short_spans_to_neighbors(resolved_turns, unsure_spans)
+        # Preserve raw_sound_live_media on re-attached turns
+        for t in turns:
+            if t.raw_sound_live_media is None:
+                t.raw_sound_live_media = "live" if have_stems else "none"
+
+    # Point 7: Until M2, gallery-matched voice (e.g. SPEED) = live (confidence="voice"),
+    # every other voice = unknown ([?]). Raw sound guess stays in JSON only.
+    for t in turns:
+        if t.speaker in matched_gallery:
+            t.live_media = "live"
+            t.live_media_confidence = "voice"
+        else:
+            t.live_media = "unknown"
+            t.live_media_confidence = "none"
 
     # 8. H6 Speech Transcription (faster-whisper large-v3-turbo), then join chopped sentences
     utterances = stage("H6: Transcription", lambda: transcribe_and_align(vocals_wav, turns))
@@ -268,11 +303,25 @@ def run_hearing_pipeline(
 
     # 10. H7 Prosody Dynamics (Speech-Only YIN F0 + RMS)
     def _prosody():
+        spk_counts: Dict[str, int] = {}
+        spk_durs: Dict[str, float] = {}
+        for u in utterances:
+            spk_counts[u.speaker] = spk_counts.get(u.speaker, 0) + 1
+            spk_durs[u.speaker] = spk_durs.get(u.speaker, 0.0) + max(0.0, u.end - u.start)
+
         spans_to_analyse = [(u.start, u.end, u.speaker) for u in utterances]
         for u, p in zip(utterances, analyse_prosody(y_voc, 16000, spans_to_analyse)):
             u.pitch_hz = p.pitch_hz
-            u.pitch_vs_normal_st = p.pitch_vs_normal_st
             u.loudness_db = p.loudness_db
+            # Point 5: Require >= 10 utterances and >= 30s speech (and not UNSURE grab-bag) for a real baseline
+            has_baseline = (u.speaker != "UNSURE" and spk_counts.get(u.speaker, 0) >= 10 and spk_durs.get(u.speaker, 0.0) >= 30.0)
+            if not has_baseline:
+                u.pitch_vs_normal_st = None
+                u.loudness_vs_normal_db = None
+                u.prosody_summary = ""
+                continue
+
+            u.pitch_vs_normal_st = p.pitch_vs_normal_st
             u.loudness_vs_normal_db = p.loudness_vs_normal_db
             desc_parts = []
             if p.loudness_vs_normal_db is not None:
@@ -286,9 +335,9 @@ def run_hearing_pipeline(
                 elif p.pitch_vs_normal_st <= -2.0:
                     desc_parts.append("lower pitch than usual")
             u.prosody_summary = ", ".join(desc_parts)
-        # emotion only counts when it is unusual for the speaker and the voice agrees
+        # emotion only counts when it is unusual for the speaker, >=1.0s & >=3 words, and voice agrees
         if mode == "heavy":
-            calibrate_emotions(utterances)
+            calibrate_emotions(utterances, min_dur_s=1.0, min_words=3)
         else:
             for u in utterances:
                 u.emotion_confident = False
@@ -333,6 +382,7 @@ def run_hearing_pipeline(
 
     logger.info(f"Hearing outputs successfully saved to {output_dir}")
 
+    from . import narrative as _narr_mod
     return {
         "video_id": video_id,
         "duration_seconds": round(total_audio_duration_s, 2),
@@ -347,6 +397,7 @@ def run_hearing_pipeline(
         "num_events": len(sound_events),
         "stage_timings": stage_timings,
         "stage_vram": stage_vram,
+        "narrative_stats": dict(getattr(_narr_mod, "LAST_NARRATIVE_STATS", {}) or {}),
         "jsonl_path": jsonl_path,
         "txt_path": txt_path,
     }
