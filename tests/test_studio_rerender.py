@@ -215,3 +215,33 @@ def test_rerender_moves_thumbnail_next_to_clip(light_rerender, monkeypatch):
     P.rerender_clip(clip, layout="gameplay")
     assert os.path.getsize(base + ".jpg") == 222
     assert not os.path.exists(base + ".rendering.jpg")
+
+
+def test_live_buffer_says_why_it_found_nothing(in_tmp, monkeypatch):
+    why = []
+    assert P._live_buffer_for_clip({"stream_id": "yt_gone"}, 10, why) is None
+    assert why == ["the stream recording folder for this clip is gone"]
+    _mk("downloads/live_buffer/yt_short/live_stream.ts")
+    monkeypatch.setattr("clipper.detection.get_media_duration_seconds", lambda p: 100.0)
+    why = []
+    assert P._live_buffer_for_clip({"stream_id": "yt_short"}, 500, why) is None
+    assert "shorter" in why[0]
+
+
+def test_editor_filmstrip_reports_what_can_be_done(in_tmp, monkeypatch):
+    """A live clip whose recording is gone can only be shortened; n=0 answers without frames."""
+    import server
+    rough = in_tmp / "r.mp4"
+    _mk(str(rough))
+    clip = {"filename": "live_yt_gone_120000_100s.mp4", "stream_id": "yt_gone",
+            "rough_path": str(rough), "start_seconds": 100.0, "end_seconds": 160.0}
+    monkeypatch.setattr(server, "_editor_clip", lambda ref: (clip, None))
+    monkeypatch.setattr(server, "EDITOR_CACHE", str(in_tmp / "cache"))
+    r = server.editor_filmstrip(server.EditorRef(live=clip["filename"], start=0, end=500, n=0))
+    assert r["source"] == "clip_only" and r["can_extend"] is False
+    assert "gone" in r["reason"] and r["frames"] == []
+    # a VOD with a link can always be extended (the extra part is downloaded)
+    vclip = dict(clip, filename="clip_01.mp4", stream_id=None, vod_input="https://youtu.be/abc")
+    monkeypatch.setattr(server, "_editor_clip", lambda ref: (vclip, {"vod_input": "https://youtu.be/abc"}))
+    r = server.editor_filmstrip(server.EditorRef(job_id="j", idx=0, start=0, end=500, n=0))
+    assert r["can_extend"] is True

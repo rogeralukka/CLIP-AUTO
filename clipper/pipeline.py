@@ -735,13 +735,19 @@ def _is_video_file(path: Optional[str]) -> bool:
     return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 1024 and video_height(path) > 0
 
 
-def _live_buffer_for_clip(clip: Dict[str, Any], need_until: float) -> Optional[str]:
+def _live_buffer_for_clip(clip: Dict[str, Any], need_until: float,
+                          why: Optional[List[str]] = None) -> Optional[str]:
     """The live recording that was being written when this clip was made.
 
     Never guesses: if the stream folder can't be identified uniquely, or no recording in it
     covers the clip's time, returns None. (Cutting from another stream's buffer, or from a
     newer recording after the buffer was rotated, gives the wrong footage.)
+    `why`, if given, gets a plain-words reason appended when nothing is found.
     """
+    def miss(reason: str) -> None:
+        if why is not None:
+            why.append(reason)
+        return None
     import re as _re
     root = os.path.join("downloads", "live_buffer")
     dirs: List[str] = []
@@ -760,7 +766,8 @@ def _live_buffer_for_clip(clip: Dict[str, Any], need_until: float) -> Optional[s
     if len(dirs) != 1:
         if len(dirs) > 1:
             logger.warning(f"Clip {clip.get('filename')}: {len(dirs)} live buffers match; not guessing")
-        return None
+            return miss("more than one stream recording could belong to this clip")
+        return miss("the stream recording folder for this clip is gone")
     d = dirs[0]
     files = [os.path.join(d, f) for f in os.listdir(d)
              if f == "live_stream.ts" or (f.startswith("live_stream_prev_") and f.endswith(".ts"))]
@@ -773,13 +780,13 @@ def _live_buffer_for_clip(clip: Dict[str, Any], need_until: float) -> Optional[s
     else:
         files = [f for f in files if os.path.basename(f) == "live_stream.ts"]
     if not files:
-        return None
+        return miss("the recording this clip came from was replaced or deleted")
     from .detection import get_media_duration_seconds
     try:
         if get_media_duration_seconds(files[0]) + 0.5 < need_until:
-            return None
+            return miss("the stream recording is shorter than this clip's time")
     except Exception:
-        return None
+        return miss("the stream recording could not be read")
     return os.path.abspath(files[0])
 
 

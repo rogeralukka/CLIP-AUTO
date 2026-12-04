@@ -689,11 +689,12 @@ def _editor_clip(ref: EditorRef):
     return clips[ref.idx], job
 
 
-def _full_video_source(clip: Dict[str, Any], job: Optional[Dict[str, Any]]) -> Optional[str]:
+def _full_video_source(clip: Dict[str, Any], job: Optional[Dict[str, Any]],
+                       why: Optional[List[str]] = None) -> Optional[str]:
     """A local video covering the whole stream/video (not just the clip), if we have one."""
     from clipper.pipeline import _is_video_file, _live_buffer_for_clip
     if clip.get("buffer_file") or (clip.get("filename") or "").startswith("live_"):
-        return _live_buffer_for_clip(clip, 0)
+        return _live_buffer_for_clip(clip, 0, why)
     for cand in ((job or {}).get("video_path"), clip.get("source_video"), (job or {}).get("vod_input")):
         if cand and not re.match(r"^https?://", str(cand)):
             if _is_video_file(cand):
@@ -708,13 +709,18 @@ def _grab_frame(src: str, t: float, out: str) -> bool:
     if os.path.isfile(out) and os.path.getsize(out) > 0:
         return True
     from clipper.utils import get_ffmpeg_path
-    cmd = [get_ffmpeg_path() or "ffmpeg", "-loglevel", "error", "-y", "-ss", f"{max(0.0, t):.2f}", "-i", src,
-           "-frames:v", "1", "-vf", "scale=192:-2", "-q:v", "6", out]
-    try:
-        subprocess.run(cmd, capture_output=True, timeout=30)
-    except Exception:
-        return False
-    return os.path.isfile(out) and os.path.getsize(out) > 0
+    ff = get_ffmpeg_path() or "ffmpeg"
+    tail = ["-ss", f"{max(0.0, t):.2f}", "-i", src, "-frames:v", "1", "-vf", "scale=192:-2", "-q:v", "6", out]
+    # A thumbnail only needs the nearest keyframe: decoding keyframes only is ~4x faster.
+    # If that gives nothing (no keyframe left before the end), decode normally.
+    for extra in (["-skip_frame", "nokey"], []):
+        try:
+            subprocess.run([ff, "-loglevel", "error", "-y"] + extra + tail, capture_output=True, timeout=30)
+        except Exception:
+            continue
+        if os.path.isfile(out) and os.path.getsize(out) > 0:
+            return True
+    return False
 
 
 @app.post("/api/editor/filmstrip")
@@ -726,16 +732,18 @@ def editor_filmstrip(ref: EditorRef):
     import hashlib
     from concurrent.futures import ThreadPoolExecutor
     clip, job = _editor_clip(ref)
-    n = max(4, min(32, int(ref.n or 16)))
+    # n == 0: only say what is available (fast), no frames
+    n = 0 if ref.n == 0 else max(4, min(32, int(ref.n or 16)))
     t0, t1 = float(ref.start), max(float(ref.start) + 1.0, float(ref.end))
-    full = _full_video_source(clip, job)
+    why: List[str] = []
+    full = _full_video_source(clip, job, why)
     rough = clip.get("rough_path")
     c_start = float(clip.get("start_seconds", 0.0))
     c_end = float(clip.get("end_seconds", c_start))
     key = hashlib.md5(f"{full or rough}|{os.path.getmtime(full or rough) if (full or rough) and os.path.isfile(full or rough) else 0}".encode()).hexdigest()[:16]
     d = os.path.join(EDITOR_CACHE, key)
     os.makedirs(d, exist_ok=True)
-    times = [t0 + (i + 0.5) * (t1 - t0) / n for i in range(n)]
+    times = [t0 + (i + 0.5) * (t1 - t0) / n for i in range(n)] if n else []
 
     def one(t):
         if full:
@@ -747,9 +755,17 @@ def editor_filmstrip(ref: EditorRef):
         out = os.path.join(d, f"f_{int(round(t * 10))}.jpg")
         return out if _grab_frame(src, at, out) else None
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    with ThreadPoolExecutor(max_workers=max(2, min(8, (os.cpu_count() or 4)))) as ex:
         paths = list(ex.map(one, times))
+    from clipper.downloader import is_url
+    is_live = bool(clip.get("buffer_file") or (clip.get("filename") or "").startswith("live_"))
+    vod = (job or {}).get("vod_input") or clip.get("vod_input")
+    # can the clip be made longer? Needs the whole recording here, or a link to download from
+    can_extend = bool(full) or (not is_live and bool(vod) and is_url(vod))
     return {"source": "full" if full else ("clip_only" if rough else "none"),
+            "can_extend": can_extend,
+            "reason": (why[0] if why else ("only the clip was kept" if not full else "")),
+            "clip_start": c_start, "clip_end": c_end,
             "times": [round(t, 2) for t in times],
             "frames": [os.path.relpath(p, ROOT).replace(os.sep, "/") if p else None for p in paths]}
 
@@ -1004,6 +1020,18 @@ def _enrich_clip_crop(c: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -
         src_w, src_h = int(frame_size[0]), int(frame_size[1])
         c["frame_w"] = src_w
         c["frame_h"] = src_h
+        # Heights of the title band and the cam section in the 1080x1920 output, exactly as
+        # the renderer plans them, so the editor's live preview matches the real render.
+        try:
+            from clipper.cutter import plan_cam_band, _cam_max_scale, TOP_BAND
+            info = dict(fcam)
+            info.setdefault("frame_size", (src_w, src_h))
+            if c.get("custom_cam"):
+                info["custom_cam"] = c["custom_cam"]
+            c["top_band"] = TOP_BAND
+            c["cam_band_h"] = plan_cam_band("split", info, _cam_max_scale())
+        except Exception:
+            pass
 
         # 1. Facecam box
         if c.get("custom_cam"):

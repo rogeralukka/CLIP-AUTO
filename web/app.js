@@ -535,7 +535,7 @@ function renderJobCard(j) {
     <div class="row">${act.join("")}</div>
     <div class="steps" style="grid-column:1/-1">
       ${STAGES.map(([k, l]) => {
-        const state = st[k] || "WAITING";
+        const state = st[k] || (j.status === "COMPLETED" ? "DONE" : "WAITING");
         const running = state === "RUNNING" && j.status === "RUNNING";
         const pct = state === "DONE" ? 100 : running ? (j.stage_pct || 0) : 0;
         const tail = running ? ` · ${Math.floor(pct)}%` : state === "SKIPPED" ? " · skipped" : state === "DONE" ? " ✓" : "";
@@ -849,6 +849,11 @@ function renderSingleClipHtml(c, n, source) {
         <button class="btn keep ${isKept ? "on" : ""}" data-st="KEPT">✓ Keep</button>
         <button class="btn rej ${isRej ? "on" : ""}" data-st="REJECTED">✕ Reject</button>
       </div>
+      <div class="row" style="gap:8px;flex-wrap:nowrap">
+        <button class="btn pri sm" data-open-editor style="flex:1;font-weight:700">✏️ Edit in Studio</button>
+        <a class="btn sm" href="${media(c.path)}" download title="Download the clip">⬇</a>
+        ${c._sourceType === "live" ? `<button class="btn sm ghost danger" data-del-live-clip="${esc(fn)}" title="Delete this clip">🗑</button>` : ""}
+      </div>
 
       <!-- AI Training Rating Bar -->
       <div class="rating-box" style="margin: 8px 0;">
@@ -874,22 +879,16 @@ function renderSingleClipHtml(c, n, source) {
       </div>
 
       ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>📅 Add to Publish plan</button>`}
-      <div class="col">
-        <div class="tabs" data-tabs>
-          ${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button class="btn sm ${t ? "ghost" : ""}" data-tab="${k}">${l}</button>`).join("")}
+      <details class="cap-details">
+        <summary>Post captions</summary>
+        <div class="col" style="margin-top:8px">
+          <div class="tabs" data-tabs>
+            ${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button class="btn sm ${t ? "ghost" : ""}" data-tab="${k}">${l}</button>`).join("")}
+          </div>
+          <div class="capbox" data-cap>${esc(capText(p, "youtube"))}</div>
+          <button class="btn sm" data-copy>Copy caption</button>
         </div>
-        <div class="capbox" data-cap>${esc(capText(p, "youtube"))}</div>
-        <button class="btn sm" data-copy>Copy caption</button>
-      </div>
-
-      <button class="btn pri sm" data-open-editor style="width:100%;margin:10px 0 6px;gap:6px;font-weight:700">✏️ Open Studio Editor</button>
-
-      <div class="row" style="margin-top:8px;justify-content:space-between;align-items:center">
-        <a class="btn sm" href="${media(c.path)}" download>Download 💾</a>
-        ${c._sourceType === "live" ? `
-          <button class="btn sm danger" data-del-live-clip="${esc(fn)}" title="Delete video file">Delete 🗑️</button>
-        ` : ''}
-      </div>
+      </details>
     </div>
   </div>`;
 }
@@ -1195,8 +1194,10 @@ function openStudioEditor(clip) {
   const frameW = clip.frame_w || (clip.facecam && clip.facecam.frame_size && clip.facecam.frame_size[0]) || 1280;
   const frameH = clip.frame_h || (clip.facecam && clip.facecam.frame_size && clip.facecam.frame_size[1]) || 720;
 
-  const camBandH = 640;
-  const gameBandH = 1920 - 100 - camBandH; // 1180
+  // cam section height and title band exactly as the renderer plans them (server sends both)
+  const camBandH = Number(clip.cam_band_h) || 640;
+  const topBand = Number(clip.top_band) || 192;
+  const gameBandH = 1920 - topBand - camBandH;
   const targetGameAspect = 1080 / gameBandH; // ~0.915254
   const targetCamAspect = 1080 / camBandH; // ~1.6875
 
@@ -1255,9 +1256,11 @@ function openStudioEditor(clip) {
     frameH,
     camH: camBandH,
     gameH: gameBandH,
+    topBand,
     defCam,
     defGame,
     facecamBox: initialFacecam,
+    hasRealCam,
     gameplayBox: initialGameplay,
     showFacecam: initialFacecam !== null,
     showGameplay: initialGameplay !== null,
@@ -1284,14 +1287,19 @@ function openStudioEditor(clip) {
       E.gameplayBox = [Math.max(0, Math.min(E.frameW - correctW, gx)), gy, correctW, gh];
     }
   }
-  if (E.facecamBox && Array.isArray(E.facecamBox)) {
+  if (E.facecamBox && Array.isArray(E.facecamBox) && E.layout === "split") {
+    // reshape to the cam section's shape, keeping the box centred on the cam
     const [cx, cy, cw, ch] = E.facecamBox;
     const curAspect = cw / Math.max(1, ch);
     if (Math.abs(curAspect - targetCamAspect) > 0.04) {
-      const correctW = Math.round(ch * targetCamAspect);
-      E.facecamBox = [Math.max(0, Math.min(E.frameW - correctW, cx)), cy, correctW, ch];
+      let nw = Math.round(ch * targetCamAspect), nh = ch;
+      if (nw > E.frameW) { nw = E.frameW; nh = Math.round(nw / targetCamAspect); }
+      const nx = Math.max(0, Math.min(E.frameW - nw, Math.round(cx + cw / 2 - nw / 2)));
+      const ny = Math.max(0, Math.min(E.frameH - nh, Math.round(cy + ch / 2 - nh / 2)));
+      E.facecamBox = [nx, ny, nw, nh];
     }
   }
+  E.abort = new AbortController();   // removes every window listener when the editor closes
   window._studioEditor = E;
 
   const modal = document.createElement("div");
@@ -1301,33 +1309,21 @@ function openStudioEditor(clip) {
   <div class="studio-modal">
     <div class="studio-header">
       <div class="studio-header-title">
-        <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? '🔴 Live Stream' : '🎬 Video'}</span>
-        <span>Studio Clip Editor · <b style="color:var(--tx)" id="ed-top-title">${esc(E.hookTitle || E.fn)}</b></span>
-        <span class="chip ok" id="ed-header-dur-badge">${Math.round(E.duration)}s</span>
+        <button class="btn ghost sm" id="ed-close-btn" title="Close (Esc)">✕</button>
+        <span class="chip ${isLive ? 'hot' : 'ac'} nowrap">${isLive ? '● Live' : 'Video'}</span>
+        <span class="studio-title-text" id="ed-top-title" title="${esc(E.hookTitle || E.fn)}">${esc(E.hookTitle || E.fn)}</span>
+        <span class="chip nowrap" id="ed-header-dur-badge">${Math.round(E.duration)}s</span>
       </div>
-      <div class="row" style="gap:10px;align-items:center">
-        <button class="btn ghost sm" id="ed-close-btn">✕ Close</button>
-        <button class="btn-remake" id="ed-remake-btn">
-          <span>⚡ Save & Re-Make Clip</span>
-        </button>
-      </div>
+      <button class="btn-remake" id="ed-remake-btn"><span>Save & Re-Make</span></button>
     </div>
 
     <div class="studio-body">
-      <!-- LEFT COLUMN: 9:16 VERTICAL PREVIEW & DRAGGABLE CAPTIONS -->
+      <!-- LEFT: 9:16 PREVIEW -->
       <div class="studio-preview-pane">
-        <div class="row" style="gap:6px;width:290px;justify-content:space-between;margin-bottom:2px">
-          <span class="small muted mono">9:16 Vertical Preview</span>
-          <div class="row" style="gap:4px">
-            <button class="btn sm ghost" id="btn-toggle-live-crop" style="padding:2px 6px;font-size:11px;color:var(--ac, #00e5ff)" title="Toggle real-time live crop preview">
-              ⚡ Live Crop: ON
-            </button>
-            <button class="btn sm ghost" id="btn-toggle-overlay" style="padding:2px 6px;font-size:11px" title="Toggle interactive captions and hook overlay">
-              🎛️ Overlay: ON
-            </button>
-          </div>
+        <div class="studio-preview-tools">
+          <button class="btn sm ghost tog on" id="btn-toggle-live-crop" title="Show your crop boxes live (off = the rendered clip)">Live crop</button>
+          <button class="btn sm ghost tog on" id="btn-toggle-overlay" title="Show the text you can drag on the preview">Text overlay</button>
         </div>
-
         <div class="studio-phone-wrap" id="phone-preview-wrap">
           <video id="studio-vert-video" src="${E.verticalMedia}" poster="${E.posterMedia}" playsinline loop muted class="studio-video"></video>
           <canvas id="studio-live-bg" width="270" height="480" class="studio-live-bg"></canvas>
@@ -1367,18 +1363,15 @@ function openStudioEditor(clip) {
           </div>
         </div>
 
-        <!-- Video player controls -->
-        <div class="row" style="gap:8px;align-items:center;width:290px;justify-content:space-between">
-          <button class="btn sm ghost" id="ed-play-toggle">⏸ Pause</button>
+        <div class="studio-player-bar">
+          <button class="btn sm" id="ed-play-toggle">⏸ Pause</button>
           <span class="mono small muted" id="ed-time-display">${fmt(E.start)} / ${fmt(E.end)}</span>
           <button class="btn sm ghost" id="ed-mute-toggle">🔊 Unmute</button>
         </div>
       </div>
 
-      <!-- RIGHT COLUMN: STUDIO CONTROLS (CROP, TIMELINE, CAPTIONS, AI POST) -->
+      <!-- RIGHT: TOOLS IN TABS -->
       <div class="studio-controls-pane">
-        
-        <!-- REAL-TIME REMAKE PROGRESS BANNER -->
         <div id="ed-remake-progress-card" class="ed-remake-progress-banner" style="display:none">
           <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
             <div class="row" style="gap:8px;align-items:center">
@@ -1395,22 +1388,26 @@ function openStudioEditor(clip) {
           </div>
         </div>
 
-        <!-- SECTION 1: 16:9 SOURCE & INTERACTIVE CROP BOXES (POLYGONS) -->
-        <div class="editor-section-card">
-          <div class="editor-section-title">
-            <span>1. Original 16:9 Source & Crop Zones</span>
-            <div class="row" style="gap:8px;align-items:center">
-              <button class="btn sm ghost" id="btn-toggle-crop-grid" style="padding:2px 8px;font-size:11px" title="Toggle alignment grid">📐 Grid: ON</button>
-              <button class="btn sm" id="btn-add-cam" style="background:rgba(0,229,255,0.18);border:1px solid #00e5ff;color:#00e5ff;font-weight:700;padding:3px 10px;font-size:11px">＋ Add Facecam Box</button>
-              <button class="btn sm" id="btn-add-game" style="background:rgba(0,255,102,0.18);border:1px solid #00ff66;color:#00ff66;font-weight:700;padding:3px 10px;font-size:11px">＋ Add Gameplay Box</button>
+        <div class="studio-tabs" id="ed-tabs" role="tablist">
+          <button class="on" data-tab="crop">Layout & crop</button>
+          <button data-tab="captions">Captions</button>
+          <button data-tab="hook">Big text</button>
+          <button data-tab="post">Post text</button>
+        </div>
+
+        <!-- TAB: LAYOUT & CROP -->
+        <div class="studio-tab-panel on" data-panel="crop">
+          <div class="row wrap" style="justify-content:space-between;gap:8px">
+            <div class="seg acc" id="ed-layout-seg">
+              ${[["split", "Cam + game"], ["gameplay", "Full frame"], ["irl", "Follow person"], ["face", "Cam only"]].map(([v, l]) => `<button data-v="${v}" class="${E.layout === v ? 'on' : ''}">${l}</button>`).join("")}
+            </div>
+            <div class="row" style="gap:6px">
+              <button class="btn sm ghost" id="btn-add-cam">+ Cam box</button>
+              <button class="btn sm ghost" id="btn-add-game">+ Game box</button>
+              <button class="btn sm ghost" id="btn-toggle-crop-grid" title="Show/hide the guide lines">Grid</button>
+              <button class="btn sm ghost" id="btn-reset-crop" title="Go back to the automatic boxes">↺ Auto</button>
             </div>
           </div>
-          
-          <div class="row" style="justify-content:space-between;align-items:center;gap:6px">
-            <span class="small muted">Active Polygons:</span>
-            <div id="active-polygons-list" class="row" style="gap:6px;flex-wrap:wrap"></div>
-          </div>
-          
           <div class="crop-canvas-wrap" id="crop-canvas-wrap">
             <video id="crop-source-player" src="${E.roughMedia}" playsinline muted loop class="crop-source-video"></video>
             
@@ -1450,158 +1447,142 @@ function openStudioEditor(clip) {
             </div>
           </div>
 
-          <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-            <div class="seg acc" id="ed-layout-seg">
-              ${[["split", "Split (Game + Cam)"], ["gameplay", "Framed (Full 16:9 + Blur)"], ["irl", "Follow Person"], ["face", "Facecam Only"]].map(([v, l]) => `<button data-v="${v}" class="${E.layout === v ? 'on' : ''}">${l}</button>`).join("")}
-            </div>
-            <button class="btn sm ghost" id="btn-reset-crop">↺ Auto Reset</button>
+          <div class="small muted" id="ed-layout-note" style="display:${E.layout === 'irl' ? 'block' : 'none'}">Follow person: the person is found and followed automatically when the clip is made, so there are no boxes to draw. The preview shows the middle of the frame.</div>
+          <div class="row wrap" style="gap:6px;align-items:center">
+            <span class="small muted">Boxes:</span>
+            <div id="active-polygons-list" class="row wrap" style="gap:6px"></div>
           </div>
         </div>
 
-        <!-- SECTION 2: 20-MINUTE TIMELINE TRIM & FILMSTRIP (INSTAGRAM STYLE) -->
-        <div class="editor-section-card">
-          <div class="editor-section-title">
-            <span>2. Timeline Trim & 20-Minute Stream Range</span>
-            <span class="chip ok" id="ed-trim-duration-badge">${E.duration.toFixed(1)}s Duration</span>
+        <!-- TAB: CAPTIONS -->
+        <div class="studio-tab-panel" data-panel="captions">
+          <div class="row wrap" style="gap:14px;align-items:center">
+            <label class="row small" style="margin:0;cursor:pointer">
+              <span class="switch"><input type="checkbox" id="ed-captions-toggle" ${E.captionsEnabled ? 'checked' : ''}><span></span></span>
+              <span>Show captions</span>
+            </label>
+            <label class="row small" style="margin:0;cursor:pointer" title="Soft glow behind the word being spoken">
+              <span class="switch"><input type="checkbox" id="ed-glow-toggle" ${E.captionGlow !== false ? 'checked' : ''}><span></span></span>
+              <span>Glow</span>
+            </label>
+            <button class="btn sm ghost danger" id="btn-sec-del-captions" style="margin-left:auto">Remove captions</button>
           </div>
-
-          <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:2px">
-            <span class="small muted mono" id="ed-span-info">Full 20-Min Span: 10m before & 10m after</span>
-            <div class="row" style="gap:4px">
-              <button class="btn sm ghost" id="btn-min-back-1m" title="Expand start 1 minute earlier">◀ -1 min</button>
-              <button class="btn sm ghost" id="btn-min-back-10s" title="Expand start 10 seconds earlier">◀ -10s</button>
-              <button class="btn sm ghost" id="btn-min-fwd-10s" title="Expand end 10 seconds later">+10s ▶</button>
-              <button class="btn sm ghost" id="btn-min-fwd-1m" title="Expand end 1 minute later">+1 min ▶</button>
-              <button class="btn sm ghost" id="btn-min-fwd-5m" title="Expand end 5 minutes later">+5 min ▶</button>
-            </div>
-          </div>
-
-          <div class="filmstrip-bar-wrap" id="filmstrip-bar-wrap">
-            <div class="filmstrip-thumbs" id="filmstrip-thumbs"></div>
-            <div class="trim-dim-overlay" id="trim-dim-left"></div>
-            <div class="trim-region-highlight" id="trim-highlight"></div>
-            <div class="trim-dim-overlay" id="trim-dim-right"></div>
-            <div class="trim-drag-handle" id="trim-handle-start" title="Drag to adjust clip start"></div>
-            <div class="trim-drag-handle" id="trim-handle-end" title="Drag to adjust clip end"></div>
-            <div class="trim-cur-playhead" id="trim-playhead" title="Current Playhead (Drag to scrub)">
-              <div class="playhead-needle-head"></div>
-              <div class="playhead-time-bubble" id="playhead-time-bubble">${fmt(E.start)}</div>
-            </div>
-          </div>
-
-          <div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
-            <div class="row" style="gap:8px;align-items:center">
-              <span class="lbl" style="margin:0">Start:</span>
-              <button class="btn sm ghost" id="btn-start-minus">-0.5s</button>
-              <input type="number" id="inp-start-sec" step="0.1" value="${E.start.toFixed(2)}" style="width:78px;padding:4px 8px;font-size:12px">
-              <button class="btn sm ghost" id="btn-start-plus">+0.5s</button>
-            </div>
-            <div class="row" style="gap:8px;align-items:center">
-              <span class="lbl" style="margin:0">End:</span>
-              <button class="btn sm ghost" id="btn-end-minus">-0.5s</button>
-              <input type="number" id="inp-end-sec" step="0.1" value="${E.end.toFixed(2)}" style="width:78px;padding:4px 8px;font-size:12px">
-              <button class="btn sm ghost" id="btn-end-plus">+0.5s</button>
-            </div>
-            <div class="row" style="gap:8px;align-items:center">
-              <button class="btn sm" id="btn-preview-range" style="display:none" title="Load the footage of the new start/end so you can see it before re-making">▶ Preview new range</button>
-              <span class="small muted mono" id="ed-active-range-txt">${fmt(E.start)} → ${fmt(E.end)}</span>
-            </div>
-          </div>
-          <div class="small muted" id="ed-filmstrip-note" style="margin-top:4px;display:none"></div>
-        </div>
-
-        <!-- SECTION 3: CAPTIONS, STYLE & PLACEMENT -->
-        <div class="editor-section-card">
-          <div class="editor-section-title">
-            <span>3. Captions, Style & Placement</span>
-            <div class="row" style="gap:10px;align-items:center">
-              <label class="row small" style="margin:0;cursor:pointer" title="Toggle glow bloom behind spoken text">
-                <span class="switch"><input type="checkbox" id="ed-glow-toggle" ${E.captionGlow !== false ? 'checked' : ''}><span></span></span>
-                <span>Text Glow</span>
-              </label>
-              <button class="btn sm danger" id="btn-sec-del-captions" style="padding:2px 8px;font-size:11px">✕ Delete Captions</button>
-              <label class="row small" style="margin:0;cursor:pointer">
-                <span class="switch"><input type="checkbox" id="ed-captions-toggle" ${E.captionsEnabled ? 'checked' : ''}><span></span></span>
-                <span>Generate captions</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap">
-            <div class="col" style="min-width:160px">
-              <span class="lbl">Caption Style Preset</span>
-              <select id="ed-preset-select" style="padding:6px 10px;font-size:12px">
-                <option value="classic_yellow" ${E.preset === 'classic_yellow' ? 'selected' : ''}>🟡 Classic Yellow (High Impact)</option>
-                <option value="clean_white" ${E.preset === 'clean_white' ? 'selected' : ''}>⚪ Clean White (Crisp Minimal)</option>
-                <option value="cyber_cyan" ${E.preset === 'cyber_cyan' ? 'selected' : ''}>🔵 Cyber Cyan (Tech & Gaming)</option>
-                <option value="neon_green" ${E.preset === 'neon_green' ? 'selected' : ''}>🟢 Neon Green (Viral Glow)</option>
-                <option value="bounce" ${E.preset === 'bounce' ? 'selected' : ''}>⚡ Bounce (Karaoke Pop)</option>
+          <div class="studio-form-grid">
+            <div class="col">
+              <span class="lbl">Style</span>
+              <select id="ed-preset-select">
+                <option value="classic_yellow" ${E.preset === 'classic_yellow' ? 'selected' : ''}>Classic yellow</option>
+                <option value="clean_white" ${E.preset === 'clean_white' ? 'selected' : ''}>Clean white</option>
+                <option value="cyber_cyan" ${E.preset === 'cyber_cyan' ? 'selected' : ''}>Cyan</option>
+                <option value="neon_green" ${E.preset === 'neon_green' ? 'selected' : ''}>Neon green</option>
+                <option value="bounce" ${E.preset === 'bounce' ? 'selected' : ''}>Bounce (karaoke)</option>
               </select>
             </div>
-
-            <div class="col" style="flex:1;min-width:160px">
-              <span class="lbl">Font Size: <span id="ed-fontsize-val" class="mono">${E.fontSize}px</span></span>
-              <input type="range" id="ed-fontsize-range" min="40" max="95" value="${E.fontSize}" style="width:100%">
+            <div class="col">
+              <span class="lbl">Size <span id="ed-fontsize-val" class="mono muted">${E.fontSize}px</span></span>
+              <input type="range" id="ed-fontsize-range" min="40" max="95" value="${E.fontSize}">
             </div>
-
-            <div class="col" style="gap:4px">
-              <span class="lbl">Quick Snap Position</span>
-              <div class="row" style="gap:4px">
-                <button class="btn sm ghost" id="btn-snap-top">Top (30%)</button>
-                <button class="btn sm ghost" id="btn-snap-center">Center (50%)</button>
-                <button class="btn sm ghost" id="btn-snap-bottom">Safe Bottom (78%)</button>
+            <div class="col">
+              <span class="lbl">Position</span>
+              <div class="seg">
+                <button id="btn-snap-top">Top</button>
+                <button id="btn-snap-center">Middle</button>
+                <button id="btn-snap-bottom">Bottom</button>
               </div>
             </div>
           </div>
+          <div class="small muted">Tip: drag the caption on the preview to place it anywhere.</div>
         </div>
 
-        <!-- SECTION 4: BIG TEXT / HOOK TITLE OVERLAY -->
-        <div class="editor-section-card">
-          <div class="editor-section-title">
-            <span>4. On-Video Big Text (Hook Banner)</span>
-            <button class="btn sm danger" id="btn-sec-del-hook" style="padding:2px 8px;font-size:11px">✕ Delete Banner</button>
-          </div>
-          <div class="row" style="gap:10px;align-items:center">
-            <input type="text" id="ed-hook-input" placeholder="Enter bold hook banner title (e.g. WHAT IS HE DOING?!)..." value="${esc(E.hookTitle)}" style="flex:1;padding:8px 12px;font-size:13px">
+        <!-- TAB: BIG TEXT -->
+        <div class="studio-tab-panel" data-panel="hook">
+          <div class="row" style="gap:8px">
+            <input type="text" id="ed-hook-input" placeholder="Big text at the top, e.g. WHAT IS HE DOING?!" value="${esc(E.hookTitle)}" style="flex:1">
             <button class="btn ghost sm" id="btn-clear-hook">Clear</button>
+            <button class="btn sm ghost danger" id="btn-sec-del-hook">Remove</button>
           </div>
-          <div class="row" style="gap:16px;align-items:center;flex-wrap:wrap;margin-top:4px">
-            <div class="col" style="flex:1;min-width:160px">
-              <span class="lbl">Hook Font Size: <span id="ed-hook-fontsize-val" class="mono">${E.hookFontSize || 56}px</span></span>
-              <input type="range" id="ed-hook-fontsize-range" min="32" max="96" value="${E.hookFontSize || 56}" style="width:100%">
+          <div class="studio-form-grid">
+            <div class="col">
+              <span class="lbl">Size <span id="ed-hook-fontsize-val" class="mono muted">${E.hookFontSize || 56}px</span></span>
+              <input type="range" id="ed-hook-fontsize-range" min="32" max="96" value="${E.hookFontSize || 56}">
             </div>
-            <div class="col" style="gap:4px">
-              <span class="lbl">Quick Snap Position</span>
-              <div class="row" style="gap:4px">
-                <button class="btn sm ghost" id="btn-hook-snap-top">Top (7%)</button>
-                <button class="btn sm ghost" id="btn-hook-snap-center">Center (50%)</button>
-                <button class="btn sm ghost" id="btn-hook-snap-bottom">Bottom (88%)</button>
+            <div class="col">
+              <span class="lbl">Position</span>
+              <div class="seg">
+                <button id="btn-hook-snap-top">Top</button>
+                <button id="btn-hook-snap-center">Middle</button>
+                <button id="btn-hook-snap-bottom">Bottom</button>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- SECTION 5: POST TEXT & AI REWRITER -->
-        <div class="editor-section-card">
-          <div class="editor-section-title">
-            <span>5. Post Metadata (YouTube Shorts / TikTok / Reels)</span>
-            <button class="btn sm pri" id="ed-ai-write-btn" style="gap:6px">✨ Write again with AI</button>
+        <!-- TAB: POST TEXT -->
+        <div class="studio-tab-panel" data-panel="post">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <span class="small muted">Title, description and tags used when you post or schedule this clip.</span>
+            <button class="btn sm pri" id="ed-ai-write-btn">✨ Write again with AI</button>
           </div>
-
           <div class="col" style="gap:4px">
             <span class="lbl">Title</span>
-            <input type="text" id="ed-post-title" value="${esc(E.title)}" placeholder="Clip Title...">
+            <input type="text" id="ed-post-title" value="${esc(E.title)}" placeholder="Clip title">
           </div>
           <div class="col" style="gap:4px">
             <span class="lbl">Description</span>
-            <textarea id="ed-post-desc" rows="2" placeholder="Compelling video description...">${esc(E.description)}</textarea>
+            <textarea id="ed-post-desc" rows="3" placeholder="Description">${esc(E.description)}</textarea>
           </div>
           <div class="col" style="gap:4px">
             <span class="lbl">Hashtags</span>
-            <input type="text" id="ed-post-tags" value="${esc(E.hashtags)}" placeholder="#shorts #gaming #viral">
+            <input type="text" id="ed-post-tags" value="${esc(E.hashtags)}" placeholder="#shorts #gaming">
+          </div>
+        </div>
+      </div>
+
+      <!-- BOTTOM: TIMELINE (always visible) -->
+      <div class="studio-timeline">
+        <div class="studio-tl-bar">
+          <span class="studio-tl-title">Trim</span>
+          <span class="chip ok" id="ed-trim-duration-badge">${E.duration.toFixed(1)}s</span>
+          <div class="row tl-grp">
+            <span class="lbl">Start</span>
+            <button class="btn sm ghost" id="btn-start-minus" title="0.5 s earlier">−</button>
+            <input type="text" id="inp-start-sec" class="mono time-inp" value="${fmt(E.start)}" title="Type a time like 31:55 or 1915.5">
+            <button class="btn sm ghost" id="btn-start-plus" title="0.5 s later">+</button>
+          </div>
+          <div class="row tl-grp">
+            <span class="lbl">End</span>
+            <button class="btn sm ghost" id="btn-end-minus" title="0.5 s earlier">−</button>
+            <input type="text" id="inp-end-sec" class="mono time-inp" value="${fmt(E.end)}" title="Type a time like 32:56 or 1976">
+            <button class="btn sm ghost" id="btn-end-plus" title="0.5 s later">+</button>
+          </div>
+          <button class="btn sm pri" id="btn-preview-range" style="display:none" title="Load the footage of the new start/end so you can see it before re-making">▶ Preview new range</button>
+          <span class="tl-sp"></span>
+          <div class="row tl-grp">
+            <button class="btn sm ghost ext-btn" id="btn-min-back-1m" title="Start 1 minute earlier">−1 min</button>
+            <button class="btn sm ghost ext-btn" id="btn-min-back-10s" title="Start 10 seconds earlier">−10s</button>
+            <button class="btn sm ghost ext-btn" id="btn-min-fwd-10s" title="End 10 seconds later">+10s</button>
+            <button class="btn sm ghost ext-btn" id="btn-min-fwd-1m" title="End 1 minute later">+1 min</button>
+            <button class="btn sm ghost" id="btn-reset-range" title="Back to the original start and end">↺</button>
           </div>
         </div>
 
+        <div class="filmstrip-bar-wrap" id="filmstrip-bar-wrap">
+          <div class="filmstrip-thumbs" id="filmstrip-thumbs"></div>
+          <div class="trim-dim-overlay" id="trim-dim-left"></div>
+          <div class="trim-region-highlight" id="trim-highlight"></div>
+          <div class="trim-dim-overlay" id="trim-dim-right"></div>
+          <div class="trim-drag-handle" id="trim-handle-start" title="Drag to change the start"></div>
+          <div class="trim-drag-handle" id="trim-handle-end" title="Drag to change the end"></div>
+          <div class="trim-cur-playhead" id="trim-playhead" title="Drag to scrub">
+            <div class="playhead-needle-head"></div>
+            <div class="playhead-time-bubble" id="playhead-time-bubble">${fmt(E.start)}</div>
+          </div>
+        </div>
+        <div class="row tl-foot">
+          <span class="small muted mono" id="ed-span-info"></span>
+          <span class="small muted" id="ed-filmstrip-note" style="display:none"></span>
+          <span class="small muted mono" id="ed-active-range-txt"></span>
+        </div>
       </div>
     </div>
   </div>`;
@@ -1616,20 +1597,43 @@ function openStudioEditor(clip) {
   initHookAndPostEditor(E, modal);
   initRemakeExecution(E, modal);
 
+  // Tabs (the crop tab's boxes are measured from the screen, so redraw them when it shows)
+  $$("#ed-tabs button", modal).forEach(b => b.onclick = () => {
+    $$("#ed-tabs button", modal).forEach(x => x.classList.toggle("on", x === b));
+    $$(".studio-tab-panel", modal).forEach(pn => pn.classList.toggle("on", pn.dataset.panel === b.dataset.tab));
+    if (b.dataset.tab === "crop" && E.renderBoxes) requestAnimationFrame(() => E.renderBoxes());
+  });
+
+  // What the user can change, to warn before closing with unsaved edits
+  const snapshot = () => JSON.stringify([E.start, E.end, E.layout, E.facecamBox, E.gameplayBox, E.showFacecam,
+    E.showGameplay, E.preset, E.captionsEnabled, E.captionGlow, E.captionX, E.captionY, E.fontSize,
+    E.hookTitle, E.hookX, E.hookY, E.hookFontSize,
+    ($("#ed-post-title", modal) || {}).value, ($("#ed-post-desc", modal) || {}).value, ($("#ed-post-tags", modal) || {}).value]);
+  E.savedState = snapshot();
+  E.markSaved = () => { E.savedState = snapshot(); };
+
   // Close actions
   const closeModal = () => {
     const v1 = $("#studio-vert-video", modal);
     const v2 = $("#crop-source-player", modal);
     if (v1) v1.pause();
     if (v2) v2.pause();
+    try { E.abort.abort(); } catch (err) { /* ignore */ }
     modal.remove();
   };
-  $("#ed-close-btn", modal).onclick = closeModal;
-  modal.onclick = (e) => { if (e.target === modal) closeModal(); };
-  const onKeyDown = (e) => {
-    if (e.key === "Escape") { closeModal(); document.removeEventListener("keydown", onKeyDown); }
+  const askClose = () => {
+    if (E.isRemaking) { toast("Wait for the re-make to finish"); return; }
+    if (snapshot() !== E.savedState && !confirm("You have changes that are not saved. Close anyway?")) return;
+    closeModal();
   };
-  document.addEventListener("keydown", onKeyDown);
+  $("#ed-close-btn", modal).onclick = askClose;
+  // (clicking outside the editor no longer closes it: too easy to lose edits by accident)
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") { document.activeElement.blur(); return; }
+    askClose();
+  }, { signal: E.abort.signal });
 }
 
 /* --- Submodule 1: Playback Controls & Transcript Sync --- */
@@ -2000,8 +2004,7 @@ function initCaptionDragAndSnap(E, modal) {
   // Overlay visibility toggle
   togBtn.onclick = () => {
     E.showOverlayBox = !E.showOverlayBox;
-    togBtn.textContent = E.showOverlayBox ? "🎛️ Overlay: ON" : "▶ Clean Video";
-    togBtn.classList.toggle("ghost", !E.showOverlayBox);
+    togBtn.classList.toggle("on", !!E.showOverlayBox);
     capBox.style.display = (E.showOverlayBox && E.captionsEnabled) ? "block" : "none";
     const hookBox = $("#draggable-hook", modal);
     if (hookBox) hookBox.style.display = (E.showOverlayBox && E.hookTitle) ? "block" : "none";
@@ -2055,8 +2058,7 @@ function initCaptionDragAndSnap(E, modal) {
       if (E.switchClock) E.switchClock(false);
       const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
       if (btnToggleLiveCrop) {
-        btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
-        btnToggleLiveCrop.style.color = "var(--ac, #00e5ff)";
+        btnToggleLiveCrop.classList.add("on");
       }
       const liveCanvas = $("#studio-live-canvas", modal);
       if (liveCanvas) liveCanvas.style.display = "block";
@@ -2155,12 +2157,13 @@ function initCaptionDragAndSnap(E, modal) {
   // Quick snap buttons
   $("#btn-snap-top", modal).onclick = () => {
     E.captionX = 540;
-    E.captionY = (E.layout === "split") ? (E.camH ? E.camH + 130 : 770) : 480;
+    // split: on the line between the cam and the game (where the renderer puts it)
+    E.captionY = (E.layout === "split") ? (E.topBand || 192) + (E.camH || 640) : 480;
     updateCapDisplay();
   };
   $("#btn-snap-center", modal).onclick = () => {
     E.captionX = 540;
-    E.captionY = (E.layout === "split") ? 1180 : 960;
+    E.captionY = 960;
     updateCapDisplay();
   };
   $("#btn-snap-bottom", modal).onclick = () => {
@@ -2193,8 +2196,7 @@ function initCropZonesEditor(E, modal) {
 
   const updateLiveCropButton = () => {
     if (!btnToggleLiveCrop) return;
-    btnToggleLiveCrop.textContent = E.isLiveCropActive ? "⚡ Live Crop: ON" : "⚡ Live Crop: OFF";
-    btnToggleLiveCrop.style.color = E.isLiveCropActive ? "var(--ac, #00e5ff)" : "";
+    btnToggleLiveCrop.classList.toggle("on", !!E.isLiveCropActive);
     if (liveCanvas) liveCanvas.style.display = E.isLiveCropActive ? "block" : "none";
     if (liveBg) liveBg.style.display = E.isLiveCropActive ? "block" : "none";
   };
@@ -2209,8 +2211,7 @@ function initCropZonesEditor(E, modal) {
       E.showOverlayBox = E.isLiveCropActive;
       const togBtn = $("#btn-toggle-overlay", modal);
       if (togBtn) {
-        togBtn.textContent = E.showOverlayBox ? "🎛️ Overlay: ON" : "▶ Clean Video";
-        togBtn.classList.toggle("ghost", !E.showOverlayBox);
+        togBtn.classList.toggle("on", !!E.showOverlayBox);
       }
       const capBox = $("#draggable-caption", modal);
       if (capBox) capBox.style.display = (E.showOverlayBox && E.captionsEnabled) ? "block" : "none";
@@ -2225,66 +2226,46 @@ function initCropZonesEditor(E, modal) {
     };
   }
 
+  // Draw part of the video so it FILLS the destination, cropping the middle: the same
+  // "scale up, then centre-crop" the renderer does, so the preview matches the real clip.
+  const drawCover = (ctx, src, sx, sy, sw, sh, dx, dy, dw, dh) => {
+    if (sw < 2 || sh < 2 || dw < 2 || dh < 2) return;
+    const ar = dw / dh;
+    if (sw / sh > ar) { const nw = sh * ar; sx += (sw - nw) / 2; sw = nw; }
+    else { const nh = sw / ar; sy += (sh - nh) / 2; sh = nh; }
+    try { ctx.drawImage(src, sx, sy, sw, sh, dx, dy, dw, dh); } catch (err) { /* frame not ready */ }
+  };
+
   const renderLivePreview = () => {
     if (!E.isLiveCropActive || !liveCanvas || !liveCtx || !vSrc || vSrc.readyState < 2) return;
-    const cw = 540, ch = 960;
-    const camH = Math.round((E.camH || 640) * 0.5); // 320px
-    const topPad = 50;
-    const gameH = ch - topPad - camH; // 590px
+    const cw = 540, ch = 960;               // canvas is the 1080x1920 output at half size
+    const topPad = Math.round((E.topBand || 192) / 2);
+    const camH = Math.round((E.camH || 640) / 2);
+    const gameH = ch - topPad - camH;
 
-    // 1. Ambient Background (rendered on liveBg with GPU CSS blur, 0 CPU overhead)
+    // blurred background (GPU CSS blur on a small canvas)
     if (bgCtx && liveBg) {
-      try {
-        bgCtx.drawImage(vSrc, 0, 0, 270, 480);
-        liveBg.style.display = "block";
-      } catch(err){}
+      try { bgCtx.drawImage(vSrc, 0, 0, 270, 480); liveBg.style.display = "block"; } catch (err) { /* not ready */ }
     }
-
-    // 2. Crisp Tiles
     liveCtx.clearRect(0, 0, cw, ch);
 
     if (E.layout === "split") {
-      // Facecam Tile (top)
       if (E.showFacecam && E.facecamBox) {
         const [cx, cy, cwBox, chBox] = E.facecamBox;
-        if (cwBox > 10 && chBox > 10) {
-          try {
-            liveCtx.drawImage(vSrc, cx, cy, cwBox, chBox, 0, topPad, cw, camH);
-          } catch(err){}
-        }
+        drawCover(liveCtx, vSrc, cx, cy, cwBox, chBox, 0, topPad, cw, camH);
       }
-
-      // Gameplay Tile (bottom)
-      if (E.showGameplay && E.gameplayBox) {
-        const [gx, gy, gwBox, ghBox] = E.gameplayBox;
-        if (gwBox > 10 && ghBox > 10) {
-          try {
-            liveCtx.drawImage(vSrc, gx, gy, gwBox, ghBox, 0, topPad + camH, cw, gameH);
-          } catch(err){}
-        }
-      }
+      // no game box drawn: the renderer picks the game area itself (E.defGame mirrors it)
+      const g = (E.showGameplay && E.gameplayBox) || E.defGame;
+      if (g) drawCover(liveCtx, vSrc, g[0], g[1], g[2], g[3], 0, topPad + camH, cw, gameH);
     } else if (E.layout === "framed" || E.layout === "gameplay") {
       const fgH = Math.round(cw * (9 / 16));
       const fgY = Math.round((ch - fgH) / 2);
-      if (E.showGameplay && E.gameplayBox) {
-        const [gx, gy, gwBox, ghBox] = E.gameplayBox;
-        try {
-          liveCtx.drawImage(vSrc, gx, gy, gwBox, ghBox, 0, fgY, cw, fgH);
-        } catch(err){}
-      } else {
-        try {
-          liveCtx.drawImage(vSrc, 0, 0, E.frameW, E.frameH, 0, fgY, cw, fgH);
-        } catch(err){}
-      }
+      const g = (E.showGameplay && E.gameplayBox) || [0, 0, E.frameW, E.frameH];
+      drawCover(liveCtx, vSrc, g[0], g[1], g[2], g[3], 0, fgY, cw, fgH);
     } else if (E.layout === "face" || E.layout === "irl") {
-      if (E.showFacecam && E.facecamBox) {
-        const [cx, cy, cwBox, chBox] = E.facecamBox;
-        try {
-          liveCtx.drawImage(vSrc, cx, cy, cwBox, chBox, 0, 0, cw, ch);
-        } catch(err){}
-      }
+      const f = (E.showFacecam && E.facecamBox) || [Math.round((E.frameW - E.frameH * 9 / 16) / 2), 0, Math.round(E.frameH * 9 / 16), E.frameH];
+      drawCover(liveCtx, vSrc, f[0], f[1], f[2], f[3], 0, 0, cw, ch);
     }
-
     liveCanvas.style.display = "block";
   };
   E.renderLivePreview = renderLivePreview;
@@ -2293,9 +2274,7 @@ function initCropZonesEditor(E, modal) {
     btnToggleGrid.onclick = () => {
       E.showCropGrid = !E.showCropGrid;
       gridOverlay.style.display = E.showCropGrid ? "block" : "none";
-      btnToggleGrid.textContent = E.showCropGrid ? "📐 Grid: ON" : "📐 Grid: OFF";
-      btnToggleGrid.style.color = E.showCropGrid ? "var(--ac, #00e5ff)" : "";
-      toast(E.showCropGrid ? "Rule-of-Thirds & Center Grid enabled" : "Crop Grid disabled");
+      btnToggleGrid.classList.toggle("on", E.showCropGrid);
     };
   }
 
@@ -2308,7 +2287,7 @@ function initCropZonesEditor(E, modal) {
     }
   };
   updateWrapMetrics();
-  window.addEventListener("resize", updateWrapMetrics);
+  window.addEventListener("resize", () => { updateWrapMetrics(); renderBoxes(); }, { signal: E.abort.signal });
 
   vSrc.onloadedmetadata = () => {
     if (vSrc.videoWidth > 100) {
@@ -2325,6 +2304,9 @@ function initCropZonesEditor(E, modal) {
         if (E.gameplayBox) {
           E.gameplayBox = [Math.round(E.gameplayBox[0] * rx), Math.round(E.gameplayBox[1] * ry), Math.round(E.gameplayBox[2] * rx), Math.round(E.gameplayBox[3] * ry)];
         }
+        if (E.defGame) {
+          E.defGame = [Math.round(E.defGame[0] * rx), Math.round(E.defGame[1] * ry), Math.round(E.defGame[2] * rx), Math.round(E.defGame[3] * ry)];
+        }
       }
     }
     renderBoxes();
@@ -2334,13 +2316,15 @@ function initCropZonesEditor(E, modal) {
   const updatePolygonPills = () => {
     let pills = [];
     if (E.showFacecam && E.facecamBox) {
-      pills.push(`<span class="polygon-item-pill facecam">■ Facecam Zone <b class="del-poly" data-del="cam" title="Delete Facecam Box">✕</b></span>`);
+      pills.push(`<span class="polygon-item-pill facecam">Cam <b class="del-poly" data-del="cam" title="Remove the cam box">✕</b></span>`);
     }
     if (E.showGameplay && E.gameplayBox) {
-      pills.push(`<span class="polygon-item-pill gameplay">■ Gameplay Zone <b class="del-poly" data-del="game" title="Delete Gameplay Box">✕</b></span>`);
+      pills.push(`<span class="polygon-item-pill gameplay">Game <b class="del-poly" data-del="game" title="Remove the game box">✕</b></span>`);
+    } else if (E.layout === "split") {
+      pills.push(`<span class="polygon-item-pill auto" title="No game box drawn: the game part is picked automatically (shown dashed)">Game: auto</span>`);
     }
     if (!pills.length) {
-      pills.push(`<span class="small muted">No crop zones defined. Full frame will be used.</span>`);
+      pills.push(`<span class="small muted">None. The whole frame is used.</span>`);
     }
     polyList.innerHTML = pills.join("");
 
@@ -2368,6 +2352,24 @@ function initCropZonesEditor(E, modal) {
       camBox.style.display = "none";
     }
 
+    // Auto game area (split with no game box): dashed, just to show what will be used
+    let autoBox = $("#crop-box-auto", canvasWrap);
+    if (!autoBox) {
+      autoBox = document.createElement("div");
+      autoBox.id = "crop-box-auto";
+      autoBox.className = "crop-box auto";
+      autoBox.innerHTML = `<span class="crop-box-badge">Game · auto</span>`;
+      canvasWrap.appendChild(autoBox);
+    }
+    const showAuto = E.layout === "split" && !(E.showGameplay && E.gameplayBox) && E.defGame;
+    autoBox.style.display = showAuto ? "block" : "none";
+    if (showAuto) {
+      autoBox.style.left = `${E.defGame[0] * sx}px`;
+      autoBox.style.top = `${E.defGame[1] * sy}px`;
+      autoBox.style.width = `${E.defGame[2] * sx}px`;
+      autoBox.style.height = `${E.defGame[3] * sy}px`;
+    }
+
     // Gameplay box
     if (E.showGameplay && E.gameplayBox) {
       gameBox.style.display = "block";
@@ -2382,22 +2384,32 @@ function initCropZonesEditor(E, modal) {
     updatePolygonPills();
     renderLivePreview();
   };
+  E.renderBoxes = renderBoxes;
   renderBoxes();
 
   // Fallback box calculations locked to vertical slot target aspect ratios
+  // a box of the given shape centred on (cx, cy), kept inside the frame
+  const boxAround = (cx, cy, aspect, h) => {
+    let bh = Math.min(h, E.frameH), bw = Math.round(bh * aspect);
+    if (bw > E.frameW) { bw = E.frameW; bh = Math.round(bw / aspect); }
+    const bx = Math.max(0, Math.min(E.frameW - bw, Math.round(cx - bw / 2)));
+    const by = Math.max(0, Math.min(E.frameH - bh, Math.round(cy - bh / 2)));
+    return [bx, by, bw, bh];
+  };
   const getFallbackCam = () => {
     if (E.layout === "face" || E.layout === "irl") {
-      const ch = E.frameH;
-      const cw = Math.round(ch * (9 / 16));
-      const cx = Math.max(0, Math.round((E.frameW - cw) / 2));
-      return [cx, 0, cw, ch];
+      // Cam only: a full-screen 9:16 slice of the real cam if one was found, else the middle
+      if (E.hasRealCam && Array.isArray(E.defCam)) {
+        const [x, y, w, h] = E.defCam;
+        return boxAround(x + w / 2, y + h / 2, 9 / 16, h);
+      }
+      return boxAround(E.frameW / 2, E.frameH / 2, 9 / 16, E.frameH);
     }
     const camH = E.camH || 640;
-    const targetAspect = 1080 / camH; // ~1.6875
+    const targetAspect = 1080 / camH;
     if (E.defCam && Array.isArray(E.defCam)) {
       const [x, y, w, h] = E.defCam;
-      const nw = Math.round(h * targetAspect);
-      return [x, y, Math.min(E.frameW - x, nw), h];
+      return boxAround(x + w / 2, y + h / 2, targetAspect, h);
     }
     if (E.clip && E.clip.crop_cam) return [...E.clip.crop_cam];
     if (E.clip && E.clip.custom_cam) return [...E.clip.custom_cam];
@@ -2638,12 +2650,18 @@ function initCropZonesEditor(E, modal) {
       E.showFacecam = true;
       E.showGameplay = false;
       E.facecamBox = getFallbackCam();
+    } else if (E.layout === "irl") {
+      // the renderer follows the person by itself and ignores boxes in this layout
+      E.showFacecam = false;
+      E.showGameplay = false;
     } else if (E.layout === "split") {
       E.showFacecam = true;
       E.showGameplay = true;
       E.facecamBox = getFallbackCam();
       E.gameplayBox = getFallbackGame();
     }
+    const ln = $("#ed-layout-note", modal);
+    if (ln) ln.style.display = E.layout === "irl" ? "block" : "none";
     renderBoxes();
     if (typeof E.renderLivePreview === "function") E.renderLivePreview();
   });
@@ -2665,71 +2683,141 @@ function initTimelineTrimScrubber(E, modal) {
   const inpEnd = $("#inp-end-sec", modal);
   const rangeTxt = $("#ed-active-range-txt", modal);
   const spanInfo = $("#ed-span-info", modal);
-  const vVert = $("#studio-vert-video", modal);
-
-  // Filmstrip placeholders first, real frames once the server has grabbed them
-  thumbsWrap.innerHTML = Array(16).fill(0).map(() => `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
+  const note = $("#ed-filmstrip-note", modal);
+  const sig = { signal: E.abort.signal };
   E.editorRef = () => (E.isLive ? { live: E.fn } : { job_id: E.jid, idx: E.idx });
 
-  // 20-Minute window: 10 minutes (600s) before start, and 10 minutes (600s) after end
-  // ...but never past the end of what was actually captured / downloaded
+  const MIN_LEN = 3.0;
+  const fmtP = (t) => { const r = Math.round(t * 10) / 10; const w = Math.floor(r); return fmt(w) + "." + Math.round((r - w) * 10); };
+  const clipStart = Number(E.clip.start_seconds) || E.start;
+  const clipEnd = Number(E.clip.end_seconds) || E.end;
   const srcEnd = Number(E.clip.source_duration) > 0 ? Number(E.clip.source_duration) : Infinity;
-  const tMin = Math.max(0, E.start - 600);
-  const tMax = Math.max(E.end, Math.min(E.end + 600, srcEnd));
-  const totalSpan = Math.max(30, tMax - tMin);
+  // How far the clip may grow: up to 10 min each way, inside what was recorded/downloaded.
+  // Narrowed to the clip itself once the server says the rest of the stream isn't available.
+  const lim = { min: Math.max(0, clipStart - 600), max: Math.min(clipEnd + 600, srcEnd) };
+  if (!isFinite(lim.max)) lim.max = clipEnd + 600;
 
-  spanInfo.textContent = `20-Min Stream Window: ${fmt(tMin)} → ${fmt(tMax)}`;
+  // The bar shows a zoomed view around the selection (the clip takes about half the bar), so
+  // the frames are big enough to recognise. It follows the selection when it grows.
+  const view = { t0: 0, t1: 1 };
+  const fitView = () => {
+    const pad = Math.max(10, (E.end - E.start) * 0.5);
+    view.t0 = Math.max(lim.min, E.start - pad);
+    view.t1 = Math.min(lim.max, E.end + pad);
+    if (view.t1 - view.t0 < 10) view.t1 = view.t0 + 10;
+  };
+  const span = () => Math.max(1, view.t1 - view.t0);
+  const pct = (t) => ((t - view.t0) / span()) * 100;
 
-  api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: tMin, end: tMax, n: 16 } })
-    .then(r => {
-      if (!r || !Array.isArray(r.frames)) return;
-      thumbsWrap.innerHTML = r.frames.map(f => f
-        ? `<img src="${media(f)}" class="filmstrip-frame" alt="" loading="lazy">`
-        : `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
-      const note = $("#ed-filmstrip-note", modal);
-      if (note && r.source !== "full") {
-        note.style.display = "block";
-        note.textContent = "Only the clip itself is on this PC, so frames outside it are blank. Extending still works: Preview or Re-Make downloads that part.";
-      }
-    })
-    .catch(() => {});
+  // ---- filmstrip frames (real frames from the server; striped where none exist) ----
+  let stripReq = 0;
+  let stripTimer = null;
+  const loadStrip = () => {
+    const my = ++stripReq;
+    const n = Math.max(6, Math.min(24, Math.round((barWrap.clientWidth || 800) / 80)));
+    thumbsWrap.innerHTML = Array(n).fill(0).map(() => `<div class="filmstrip-frame filmstrip-empty loading"></div>`).join("");
+    api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: view.t0, end: view.t1, n } })
+      .then(r => {
+        if (my !== stripReq || !r || !Array.isArray(r.frames)) return;
+        thumbsWrap.innerHTML = r.frames.map(f => f
+          ? `<img src="${media(f)}" class="filmstrip-frame" alt="" draggable="false">`
+          : `<div class="filmstrip-frame filmstrip-empty"></div>`).join("");
+        E.canExtend = !!r.can_extend;
+        if (!r.can_extend && (lim.min < clipStart || lim.max > clipEnd)) {
+          // nothing outside the clip exists anywhere we can reach: trimming only
+          lim.min = clipStart; lim.max = clipEnd;
+          E.start = Math.max(E.start, lim.min); E.end = Math.min(E.end, lim.max);
+          fitView(); renderTrim(); loadStrip();
+        }
+        $$(".ext-btn", modal).forEach(b => { b.disabled = !r.can_extend; });
+        if (note) {
+          if (r.source === "full") {
+            note.style.display = "none";
+          } else if (r.can_extend) {
+            note.style.display = "block";
+            note.textContent = "Only the clip is saved on this PC, so the timeline shows its frames only. You can still make it longer: Preview or Save & Re-Make downloads the extra part.";
+          } else {
+            note.style.display = "block";
+            note.textContent = `This clip can only be shortened: ${r.reason || "the rest of the stream isn't saved"}.`;
+          }
+        }
+      })
+      .catch(() => {});
+  };
+  const queueStrip = () => { clearTimeout(stripTimer); stripTimer = setTimeout(loadStrip, 250); };
 
   const renderTrim = () => {
-    const pStart = ((E.start - tMin) / totalSpan) * 100;
-    const pEnd = ((E.end - tMin) / totalSpan) * 100;
-    const pWidth = Math.max(1, pEnd - pStart);
-
-    dimL.style.width = `${pStart}%`;
+    const pStart = pct(E.start);
+    const pEnd = pct(E.end);
+    dimL.style.width = `${Math.max(0, pStart)}%`;
     hl.style.left = `${pStart}%`;
-    hl.style.width = `${pWidth}%`;
+    hl.style.width = `${Math.max(0.5, pEnd - pStart)}%`;
     dimR.style.left = `${pEnd}%`;
-    dimR.style.width = `${100 - pEnd}%`;
+    dimR.style.width = `${Math.max(0, 100 - pEnd)}%`;
     hdlStart.style.left = `calc(${pStart}% - 8px)`;
     hdlEnd.style.left = `calc(${pEnd}% - 8px)`;
 
     E.duration = Math.max(1, E.end - E.start);
-    durBadge.textContent = `${E.duration.toFixed(1)}s Duration`;
+    durBadge.textContent = `${E.duration.toFixed(1)}s`;
+    durBadge.classList.toggle("warn", E.duration > 180);
+    durBadge.title = E.duration > 180 ? "Longer than 3 min: too long for YouTube Shorts" : "";
     headDurBadge.textContent = `${Math.round(E.duration)}s`;
-    inpStart.value = E.start.toFixed(2);
-    inpEnd.value = E.end.toFixed(2);
-    rangeTxt.textContent = `${fmt(E.start)} → ${fmt(E.end)}`;
+    if (document.activeElement !== inpStart) inpStart.value = fmtP(E.start);
+    if (document.activeElement !== inpEnd) inpEnd.value = fmtP(E.end);
+    // ruler ends of the zoomed bar (the selection itself is in the Start/End boxes)
+    spanInfo.textContent = fmt(view.t0);
+    rangeTxt.textContent = fmt(view.t1);
     const pv = $("#btn-preview-range", modal);
     if (pv) pv.style.display = (Math.abs(E.start - E.mediaStart) > 0.05 || Math.abs(E.end - E.mediaEnd) > 0.05) ? "" : "none";
+    if (E.updatePlayhead) E.updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
   };
+
+  // apply a new start/end from buttons/inputs: clamp, re-zoom if it left the view, redraw
+  const setRange = (s, e) => {
+    s = Math.max(lim.min, Math.min(s, lim.max - MIN_LEN));
+    e = Math.min(lim.max, Math.max(e, s + MIN_LEN));
+    E.start = s; E.end = e;
+    const pad = (E.end - E.start) * 0.15;
+    if (E.start < view.t0 + pad * 0.2 || E.end > view.t1 - pad * 0.2 || (view.t1 - view.t0) > (E.end - E.start) * 4 + 20) {
+      fitView(); queueStrip();
+    }
+    renderTrim();
+  };
+
+  // 1. Playhead
+  const bubble = $("#playhead-time-bubble", playhead);
+  E.updatePlayhead = (absTime) => {
+    const curT = Math.max(view.t0, Math.min(view.t1, absTime));
+    playhead.style.left = `${pct(curT)}%`;
+    if (bubble) bubble.textContent = fmt(absTime);
+  };
+
+  // Ask first what footage exists (fast), so the bar is zoomed right before frames load
+  fitView();
   renderTrim();
+  api("/api/editor/filmstrip", { method: "POST", body: { ...E.editorRef(), start: lim.min, end: lim.max, n: 0 } })
+    .then(r => {
+      if (r && !r.can_extend) {
+        lim.min = clipStart; lim.max = clipEnd;
+        E.start = Math.max(E.start, lim.min); E.end = Math.min(E.end, lim.max);
+        fitView(); renderTrim();
+      }
+    })
+    .catch(() => {})
+    .finally(loadStrip);
 
   // Load the footage of the new range into the source player (live crop draws from it)
   const pvBtn = $("#btn-preview-range", modal);
   if (pvBtn) pvBtn.onclick = async () => {
     const s0 = E.start, e0 = E.end;
     pvBtn.disabled = true;
-    pvBtn.textContent = "⏳ Loading footage…";
+    pvBtn.textContent = "Loading footage…";
     try {
       const r = await api("/api/editor/preview", { method: "POST", body: { ...E.editorRef(), start: s0, end: e0 } });
       const vSrc = $("#crop-source-player", modal);
       if (!vSrc || !r || !r.path) throw new Error("no preview");
       // captions were timed for the old start: shift them so words still land on the right frames
-      E.captionShift = s0 - (Number(E.clip.start_seconds) || 0);
+      E.captionShift = s0 - clipStart;
       E.mediaStart = s0;
       E.mediaEnd = e0;
       if (E.isLiveCropActive === false) {
@@ -2749,150 +2837,80 @@ function initTimelineTrimScrubber(E, modal) {
     }
   };
 
-  // 1. Playhead positioner and live time bubble
-  const bubble = $("#playhead-time-bubble", playhead);
-  const updatePlayhead = (absTime) => {
-    const curT = Math.max(tMin, Math.min(tMax, absTime));
-    const pCur = ((curT - tMin) / totalSpan) * 100;
-    playhead.style.left = `${pCur}%`;
-    if (bubble) bubble.textContent = fmt(curT);
-  };
-  E.updatePlayhead = updatePlayhead;
-  updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
-
-  // 2. Direct timeline scrubbing & playhead dragging
-  let draggingStart = false, draggingEnd = false, draggingRegion = false, draggingPlayhead = false;
+  // 2. Scrubbing and dragging
+  let drag = null;   // "start" | "end" | "head"
   let sPtrX = 0, origS = E.start, origE = E.end;
 
-  const seekToClientX = (clientX) => {
+  const timeAt = (clientX) => {
     const rect = barWrap.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const clickTime = tMin + ratio * totalSpan;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    return view.t0 + ratio * span();
+  };
+  const seekToClientX = (clientX) => {
     // you can only scrub inside the footage that is loaded in the player
-    const clampedAbs = Math.max(E.mediaStart, Math.min(E.mediaEnd, clickTime));
-    const targetOffset = Math.max(0, clampedAbs - E.mediaStart);
-
-    if (E.seekTo) E.seekTo(targetOffset);
-
-    updatePlayhead(clampedAbs);
-    if (typeof E.renderCaptionForTime === "function") {
-      E.renderCaptionForTime(targetOffset + (E.captionShift || 0), true);
-    }
-    if (typeof E.renderLivePreview === "function") {
-      E.renderLivePreview();
-    }
+    const abs = Math.max(E.mediaStart, Math.min(E.mediaEnd, timeAt(clientX)));
+    const off = Math.max(0, abs - E.mediaStart);
+    if (E.seekTo) E.seekTo(off);
+    E.updatePlayhead(abs);
+    if (typeof E.renderCaptionForTime === "function") E.renderCaptionForTime(off + (E.captionShift || 0), true);
+    if (typeof E.renderLivePreview === "function") E.renderLivePreview();
     const timeDisp = $("#ed-time-display", modal);
-    if (timeDisp) timeDisp.textContent = `${fmt(clampedAbs)} / ${fmt(E.end)}`;
+    if (timeDisp) timeDisp.textContent = `${fmt(abs)} / ${fmt(E.mediaEnd)}`;
   };
 
-  const startPlayheadDrag = (e) => {
+  const begin = (kind, el) => (e) => {
+    if (kind === "head" && (e.target === hdlStart || e.target === hdlEnd)) return;
     e.preventDefault(); e.stopPropagation();
-    draggingPlayhead = true;
-    seekToClientX(e.clientX);
-    try { playhead.setPointerCapture(e.pointerId); } catch(err){}
+    drag = kind; sPtrX = e.clientX; origS = E.start; origE = E.end;
+    if (kind === "head") seekToClientX(e.clientX);
+    try { el.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
   };
-  playhead.onpointerdown = startPlayheadDrag;
-  playhead.onmousedown = startPlayheadDrag;
+  hdlStart.onpointerdown = begin("start", hdlStart);
+  hdlEnd.onpointerdown = begin("end", hdlEnd);
+  playhead.onpointerdown = begin("head", playhead);
+  barWrap.onpointerdown = begin("head", barWrap);
 
-  hdlStart.onpointerdown = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    draggingStart = true;
-    sPtrX = e.clientX;
-    origS = E.start;
-    try { hdlStart.setPointerCapture(e.pointerId); } catch(err){}
-  };
-  hdlEnd.onpointerdown = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    draggingEnd = true;
-    sPtrX = e.clientX;
-    origE = E.end;
-    try { hdlEnd.setPointerCapture(e.pointerId); } catch(err){}
-  };
-
-  hl.onpointerdown = (e) => {
-    if (e.target === hdlStart || e.target === hdlEnd || e.target === playhead || playhead.contains(e.target)) return;
-    e.preventDefault();
-    seekToClientX(e.clientX);
-    draggingPlayhead = true;
-    try { hl.setPointerCapture(e.pointerId); } catch(err){}
-  };
-  hl.onmousedown = (e) => {
-    if (e.target === hdlStart || e.target === hdlEnd || e.target === playhead || playhead.contains(e.target)) return;
-    e.preventDefault();
-    seekToClientX(e.clientX);
-    draggingPlayhead = true;
-  };
-
-  barWrap.onpointerdown = (e) => {
-    if (e.target === hdlStart || e.target === hdlEnd) return;
-    e.preventDefault();
-    seekToClientX(e.clientX);
-    draggingPlayhead = true;
-    try { barWrap.setPointerCapture(e.pointerId); } catch(err){}
-  };
-  barWrap.onmousedown = (e) => {
-    if (e.target === hdlStart || e.target === hdlEnd) return;
-    e.preventDefault();
-    seekToClientX(e.clientX);
-    draggingPlayhead = true;
-  };
-
-  const onPointerMove = (e) => {
-    if (draggingPlayhead) {
-      seekToClientX(e.clientX);
-      return;
-    }
-    if (!draggingStart && !draggingEnd && !draggingRegion) return;
-    const barWidth = barWrap.clientWidth || 500;
-    const dt = ((e.clientX - sPtrX) / barWidth) * totalSpan;
-    if (draggingStart) {
-      E.start = Math.max(tMin, Math.min(E.end - 3.0, origS + dt));
-    } else if (draggingEnd) {
-      E.end = Math.max(E.start + 3.0, Math.min(tMax, origE + dt));
-    } else if (draggingRegion) {
-      const dur = origE - origS;
-      let newS = Math.max(tMin, Math.min(tMax - dur, origS + dt));
-      E.start = newS;
-      E.end = newS + dur;
-    }
+  const onMove = (e) => {
+    if (!drag) return;
+    if (drag === "head") { seekToClientX(e.clientX); return; }
+    const dt = ((e.clientX - sPtrX) / Math.max(1, barWrap.clientWidth)) * span();
+    // the view stays put while dragging; clamp to it (and to the limits)
+    if (drag === "start") E.start = Math.max(Math.max(lim.min, view.t0), Math.min(E.end - MIN_LEN, origS + dt));
+    else E.end = Math.min(Math.min(lim.max, view.t1), Math.max(E.start + MIN_LEN, origE + dt));
     renderTrim();
-    updatePlayhead(E.mediaStart + (E.getTime ? E.getTime() : 0));
   };
-
-  const onPointerUp = (e) => {
-    if (draggingPlayhead) {
-      draggingPlayhead = false;
-      try { playhead.releasePointerCapture(e.pointerId); } catch(err){}
-      try { hl.releasePointerCapture(e.pointerId); } catch(err){}
-      try { barWrap.releasePointerCapture(e.pointerId); } catch(err){}
-    }
-    if (draggingStart) { draggingStart = false; try { hdlStart.releasePointerCapture(e.pointerId); } catch(err){} }
-    if (draggingEnd) { draggingEnd = false; try { hdlEnd.releasePointerCapture(e.pointerId); } catch(err){} }
-    if (draggingRegion) { draggingRegion = false; try { hl.releasePointerCapture(e.pointerId); } catch(err){} }
+  const onUp = () => {
+    if (!drag) return;
+    const was = drag;
+    drag = null;
+    // dragged to an edge of the view: re-zoom so there is room to keep going
+    if (was !== "head") setRange(E.start, E.end);
   };
+  window.addEventListener("pointermove", onMove, sig);
+  window.addEventListener("pointerup", onUp, sig);
+  window.addEventListener("pointercancel", onUp, sig);
+  window.addEventListener("resize", queueStrip, sig);
 
-  barWrap.addEventListener("pointermove", onPointerMove);
-  barWrap.addEventListener("pointerup", onPointerUp);
-  barWrap.addEventListener("pointercancel", onPointerUp);
-  window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("mousemove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("mouseup", onPointerUp);
-
-  // Manual inputs & nudges
-  inpStart.onchange = () => { E.start = Math.max(0, Math.min(E.end - 3, parseFloat(inpStart.value) || 0)); renderTrim(); };
-  inpEnd.onchange = () => { E.end = Math.min(tMax, Math.max(E.start + 3, parseFloat(inpEnd.value) || (E.start + 15))); renderTrim(); };
-  $("#btn-start-minus", modal).onclick = () => { E.start = Math.max(0, E.start - 0.5); renderTrim(); };
-  $("#btn-start-plus", modal).onclick = () => { E.start = Math.min(E.end - 3, E.start + 0.5); renderTrim(); };
-  $("#btn-end-minus", modal).onclick = () => { E.end = Math.max(E.start + 3, E.end - 0.5); renderTrim(); };
-  $("#btn-end-plus", modal).onclick = () => { E.end = Math.min(tMax, E.end + 0.5); renderTrim(); };
-
-  // Minute-level and second-level expansion buttons
-  $("#btn-min-back-1m", modal).onclick = () => { E.start = Math.max(tMin, E.start - 60.0); renderTrim(); toast(`Start expanded to ${fmt(E.start)} (-1 min)`); };
-  $("#btn-min-back-10s", modal).onclick = () => { E.start = Math.max(tMin, E.start - 10.0); renderTrim(); toast(`Start expanded to ${fmt(E.start)} (-10s)`); };
-  $("#btn-min-fwd-10s", modal).onclick = () => { E.end = Math.min(tMax, E.end + 10.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+10s)`); };
-  $("#btn-min-fwd-1m", modal).onclick = () => { E.end = Math.min(tMax, E.end + 60.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+1 min)`); };
-  $("#btn-min-fwd-5m", modal).onclick = () => { E.end = Math.min(tMax, E.end + 300.0); renderTrim(); toast(`End expanded to ${fmt(E.end)} (+5 min)`); };
+  // Typed times accept 1:23, 01:02:03 or plain seconds
+  const parseTime = (v, fallback) => {
+    const str = String(v || "").trim();
+    if (!str) return fallback;
+    if (/^\d+(\.\d+)?$/.test(str)) return parseFloat(str);
+    const parts = str.split(":").map(Number);
+    if (parts.some(isNaN)) return fallback;
+    return parts.reduce((acc, p) => acc * 60 + p, 0);
+  };
+  inpStart.onchange = () => { setRange(parseTime(inpStart.value, E.start), E.end); inpStart.value = fmtP(E.start); };
+  inpEnd.onchange = () => { setRange(E.start, parseTime(inpEnd.value, E.end)); inpEnd.value = fmtP(E.end); };
+  $("#btn-start-minus", modal).onclick = () => setRange(E.start - 0.5, E.end);
+  $("#btn-start-plus", modal).onclick = () => setRange(E.start + 0.5, E.end);
+  $("#btn-end-minus", modal).onclick = () => setRange(E.start, E.end - 0.5);
+  $("#btn-end-plus", modal).onclick = () => setRange(E.start, E.end + 0.5);
+  $("#btn-min-back-1m", modal).onclick = () => setRange(E.start - 60, E.end);
+  $("#btn-min-back-10s", modal).onclick = () => setRange(E.start - 10, E.end);
+  $("#btn-min-fwd-10s", modal).onclick = () => setRange(E.start, E.end + 10);
+  $("#btn-min-fwd-1m", modal).onclick = () => setRange(E.start, E.end + 60);
+  $("#btn-reset-range", modal).onclick = () => setRange(clipStart, clipEnd);
 }
 
 /* --- Submodule 5: Hook Banner & AI Post Text Rewriter --- */
@@ -2915,7 +2933,7 @@ function initHookAndPostEditor(E, modal) {
     }
   };
   updatePhoneMetrics();
-  window.addEventListener("resize", updatePhoneMetrics);
+  window.addEventListener("resize", updatePhoneMetrics, { signal: E.abort.signal });
 
   const updateHookPos = (snapped = false) => {
     updatePhoneMetrics();
@@ -2960,8 +2978,7 @@ function initHookAndPostEditor(E, modal) {
         if (E.switchClock) E.switchClock(false);
         const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
         if (btnToggleLiveCrop) {
-          btnToggleLiveCrop.textContent = "⚡ Live Crop: ON";
-          btnToggleLiveCrop.style.color = "var(--ac, #00e5ff)";
+          btnToggleLiveCrop.classList.add("on");
         }
         const liveCanvas = $("#studio-live-canvas", modal);
         if (liveCanvas) liveCanvas.style.display = "block";
@@ -3174,6 +3191,10 @@ function initRemakeExecution(E, modal) {
       description: E.description,
       hashtags: E.hashtags
     };
+    // Follow person ignores boxes: don't overwrite the saved ones (they come back in other layouts)
+    if (E.layout === "irl") { delete payload.custom_cam; delete payload.custom_game; }
+    // Cam + game with no game box drawn = let the renderer pick (same as before), not "no game"
+    if (E.layout === "split" && !E.showGameplay) delete payload.custom_game;
 
     try {
       const endpoint = E.isLive
@@ -3229,18 +3250,21 @@ function initRemakeExecution(E, modal) {
           }
         } catch(err){}
 
-        if (attempts > 120) {
+        // Long clips, or ones that must download new footage, can take many minutes.
+        // Stop watching after 30 min, but say so honestly: the server may still finish it.
+        if (attempts > 1800 || !modal.isConnected) {
           clearInterval(pollTimer);
           remakeBtn.innerHTML = origHtml;
           remakeBtn.style.opacity = "";
           E.isRemaking = false;
           if (progCard) progCard.style.display = "none";
-          toast("Re-make timed out after 3 minutes", true);
+          if (modal.isConnected) toast("Still not finished after 30 min. It may still complete: check the Clips page later.", true);
         }
       }, 1000);
 
       const finishRemake = (updatedClip) => {
         E.isRemaking = false;
+        if (E.markSaved) E.markSaved();
         remakeBtn.innerHTML = '<span>✓ Saved & Re-Made!</span>';
         remakeBtn.style.background = "#00ff66";
         remakeBtn.style.opacity = "";
@@ -3257,16 +3281,14 @@ function initRemakeExecution(E, modal) {
         E.isLiveCropActive = false;
         const btnToggleLiveCrop = $("#btn-toggle-live-crop", modal);
         if (btnToggleLiveCrop) {
-          btnToggleLiveCrop.textContent = "⚡ Live Crop: OFF";
-          btnToggleLiveCrop.style.color = "";
+          btnToggleLiveCrop.classList.remove("on");
         }
 
         // Hide interactive overlays so the user views the pristine rendered video with burned text
         E.showOverlayBox = false;
         const togBtn = $("#btn-toggle-overlay", modal);
         if (togBtn) {
-          togBtn.textContent = "▶ Clean Video";
-          togBtn.classList.add("ghost");
+          togBtn.classList.remove("on");
         }
         const capBox = $("#draggable-caption", modal);
         if (capBox) capBox.style.display = "none";
