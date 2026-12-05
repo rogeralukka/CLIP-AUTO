@@ -47,6 +47,8 @@ def separate_stems(
     model.to(device)
     model.eval()
 
+    chunk_tensor = None
+    sources = None
     try:
         # Load audio at Demucs native sample rate (44100 Hz)
         audio_info = sf.info(audio_path)
@@ -81,6 +83,8 @@ def separate_stems(
 
                 vocals_chunks.append(voc)
                 no_vocals_chunks.append(no_voc)
+                chunk_tensor = None
+                sources = None
 
         full_vocals = np.concatenate(vocals_chunks, axis=1)
         full_no_vocals = np.concatenate(no_vocals_chunks, axis=1)
@@ -97,9 +101,20 @@ def separate_stems(
         logger.info(f"Stems successfully saved to {output_dir}")
 
     finally:
+        sources = None
+        chunk_tensor = None
+        try:
+            model.cpu()
+        except Exception:
+            pass
         del model
         gc.collect()
         if torch.cuda.is_available():
+            try:
+                torch.backends.cuda.cufft_plan_cache.clear()
+            except Exception:
+                pass
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
 

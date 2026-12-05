@@ -298,3 +298,125 @@ def test_voice_confidence_and_unknown_tag_formatting():
     assert "[?]" in u_other.format_line()
     assert "media" not in u_other.format_line()
     assert u_other.to_dict()["raw_sound_live_media"] == "media"
+
+
+def test_utterance_rescore_recovers_direct_and_neighbor_speed(tmp_path):
+    from clipper.hearing.gallery import rescore_utterances_against_gallery
+
+    rng = np.random.default_rng(11)
+    speed = _unit(rng.standard_normal(192))
+    gal = tmp_path / "voices"
+    gal.mkdir()
+    np.save(gal / "SPEED.npy", speed)
+
+    class SegmentMapExtractor:
+        def __init__(self, emb_by_tag):
+            self.emb_by_tag = emb_by_tag
+
+        def extract_embedding(self, wav):
+            tag = int(round(float(wav[0]) * 10))
+            return self.emb_by_tag[tag]
+
+    sr = 16000
+    y_voc = np.zeros(30 * sr, dtype=np.float32)
+    # Place distinct markers at each utterance's start sample
+    # 0: SPEED at 0-2s (not rescored)
+    # 1: VOICE_A direct Speed at 10-12s (score ~0.55 >= 0.38)
+    # 2: VOICE_A neighbor Speed at 13-14.5s (gap 1s <= 3s, score ~0.34 >= 0.30)
+    # 3: VOICE_A genuine other at 16-18s (score ~0.05)
+    # 4: UNSURE too short (< 0.8s) at 20-20.5s
+    # 5: UNSURE direct Speed at 22-23.5s
+    y_voc[10 * sr:12 * sr] = 0.1
+    y_voc[13 * sr:int(14.5 * sr)] = 0.2
+    y_voc[16 * sr:18 * sr] = 0.3
+    y_voc[20 * sr:int(20.5 * sr)] = 0.4
+    y_voc[22 * sr:int(23.5 * sr)] = 0.5
+
+    embs = {
+        1: _near(speed, 0.55, rng),
+        2: _near(speed, 0.34, rng),
+        3: _near(speed, 0.05, rng),
+        4: speed,
+        5: _near(speed, 0.50, rng),
+    }
+    utts = [
+        U(0.0, 2.0, "SPEED", "Yo", live_media="live", live_media_confidence="voice"),
+        U(10.0, 12.0, "VOICE_A", "No way", live_media="unknown", live_media_confidence="none"),
+        U(13.0, 14.5, "VOICE_A", "Look at this", live_media="unknown", live_media_confidence="none"),
+        U(16.0, 18.0, "VOICE_A", "NPC line", live_media="unknown", live_media_confidence="none"),
+        U(20.0, 20.5, "UNSURE", "Hey", live_media="unknown", live_media_confidence="none"),
+        U(22.0, 23.5, "UNSURE", "How do I lock it?", live_media="unknown", live_media_confidence="none"),
+    ]
+    stats = rescore_utterances_against_gallery(
+        utts, y_voc, sr, SegmentMapExtractor(embs),
+        target_name="SPEED", gallery_dir=str(gal),
+    )
+    assert utts[1].speaker == "SPEED" and utts[1].live_media_confidence == "voice"
+    assert utts[2].speaker == "SPEED" and utts[2].live_media_confidence == "voice"
+    assert utts[3].speaker == "VOICE_A"
+    assert utts[4].speaker == "UNSURE"   # < 0.8s never rescored
+    assert utts[5].speaker == "SPEED"
+    assert stats["clusters"]["VOICE_A"]["ge_direct"] == 1
+    assert stats["clusters"]["VOICE_A"]["scored"] == 3
+
+
+def test_mid_sentence_joins_within_3s_and_adopts_unsure():
+    utts = [
+        U(0.0, 1.5, "SPEED", "So I did that now I", live_media="live", live_media_confidence="voice"),
+        U(3.2, 4.2, "UNSURE", "gotta pick up a car", live_media="unknown", live_media_confidence="none"),
+        U(5.5, 6.8, "SPEED", "Lucia will appreciate this.", live_media="live", live_media_confidence="voice"),
+        U(7.2, 8.2, "UNSURE", "What?", live_media="unknown", live_media_confidence="none"),
+    ]
+    out = merge_sentences(utts, max_gap_s=3.0, join_unsure=True)
+    assert len(out) == 2
+    assert out[0].speaker == "SPEED"
+    assert out[0].text == "So I did that now I gotta pick up a car Lucia will appreciate this."
+    assert out[0].live_media == "live"
+    assert out[1].speaker == "UNSURE"  # previous ended with '.', so stays separate
+
+    # media vs live must still never cross even when join_unsure=True
+    cross = merge_sentences([
+        U(0.0, 1.0, "VOICE_B", "Wait for", live_media="media"),
+        U(1.5, 2.5, "SPEED", "me bro", live_media="live"),
+    ], max_gap_s=3.0, join_unsure=True)
+    assert len(cross) == 2
+
+
+def test_script_shows_energy_only_and_keeps_raw_emotion():
+    u_hype = U(0.0, 2.0, "SPEED", "This is bad", emotion="happy", emotion_prob=0.92, emotion_confident=True)
+    u_sad = U(3.0, 5.0, "SPEED", "Man I lost", emotion="sad", emotion_prob=0.88, emotion_confident=True)
+    line_h = u_hype.format_line()
+    line_s = u_sad.format_line()
+    assert "(hyped)" in line_h
+    assert "happy" not in line_h and "angry" not in line_h and "surprised" not in line_h
+    assert u_hype.to_dict()["emotion"] == "happy"
+    assert "(low)" in line_s
+    assert "sad" not in line_s
+    assert u_sad.to_dict()["emotion"] == "sad"
+
+
+def test_rate_limiter_429_workers_drop_and_fallback_scene(monkeypatch):
+    from clipper.llm_cascade import ProviderRateLimiter, _parse_retry_after
+    from clipper.hearing import narrative as N
+
+    limiter = ProviderRateLimiter()
+    assert limiter.snapshot("groq")["max_workers"] == 2
+    limiter.record_429("groq", retry_after_s=1.2)
+    snap = limiter.snapshot("groq")
+    assert snap["hit_429"] is True
+    assert snap["max_workers"] == 1
+    assert snap["cooldown_remaining_s"] > 0.0
+
+    class FakeResp:
+        headers = {"Retry-After": "7.5"}
+    assert _parse_retry_after(FakeResp()) == 7.5
+
+    # If all retries fail cleanly, narrative emits explicit fallback=True Scene instead of dropping
+    monkeypatch.setattr(N, "call_llm_cascade", lambda **k: None)
+    monkeypatch.setattr(N, "get_last_call_meta", lambda: {"retries": ["groq HTTP 429"]})
+    monkeypatch.setattr(N.time, "sleep", lambda s: None)
+    scenes = N.process_narrative_pass([U(1.0, 3.0, "SPEED", "Hello chat")], max_workers=2)
+    assert len(scenes) == 1
+    assert scenes[0].fallback is True
+    assert scenes[0].to_dict().get("fallback") is True
+    assert N.LAST_NARRATIVE_STATS["fallback_batches"] == 1

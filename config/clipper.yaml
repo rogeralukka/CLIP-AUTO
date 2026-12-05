@@ -77,6 +77,19 @@ llm:
   weight_hype: 0.50
   timeout_seconds: 120           # generous timeout for 14B Q4 generation on laptop GPUs
   retry_count: 1
+  rate_limits:
+    groq:
+      rpm: 20
+      tpm: 7500
+    gemini:
+      rpm: 10
+      tpm: 100000
+    nvidia:
+      rpm: 20
+      tpm: 40000
+    ollama:
+      rpm: 60
+      tpm: 200000
 
 facecam:
   sample_interval_seconds: 0.5   # Sample 2 frames/sec for smooth continuous face tracking

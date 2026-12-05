@@ -13,11 +13,17 @@ from __future__ import annotations
 import json
 import time
 import logging
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Tuple, Optional
 
-from clipper.llm_cascade import call_llm_cascade, call_groq, clean_json_response, get_last_call_meta
-from .models import Utterance, Scene, SoundEvent
+from clipper.llm_cascade import (
+    call_llm_cascade,
+    clean_json_response,
+    get_last_call_meta,
+    get_rate_limiter,
+)
+from .models import Utterance, Scene, SoundEvent, emotion_energy_label
 
 logger = logging.getLogger("clipper.hearing.narrative")
 
@@ -149,16 +155,15 @@ def process_narrative_pass(
     # Default to fast cloud auto cascade unless explicitly overridden
     model_choice = preferred_model or "auto"
 
-    def _run_batch(batch_idx: int, window_utts: List[Tuple[int, Utterance]]) -> Tuple[int, Optional[Dict[str, Any]], Dict[str, Any]]:
-        if batch_idx > 0 and max_workers > 1:
-            time.sleep(0.6 * (batch_idx % max_workers))
+    def _run_batch(batch_idx: int, window_utts: List[Tuple[int, Utterance]], attempt: int) -> Tuple[int, Optional[Dict[str, Any]], Dict[str, Any]]:
         w_start = window_utts[0][1].start
         w_end = window_utts[-1][1].end
 
         lines = []
         for orig_idx, u in window_utts:
             shown = u.emotion and u.emotion != "neutral" and getattr(u, "emotion_confident", True)
-            ev_str = f" ({u.emotion})" if shown else ""
+            energy = emotion_energy_label(u.emotion) if shown else None
+            ev_str = f" ({energy})" if energy else ""
             pros_str = f" [{u.prosody_summary}]" if u.prosody_summary else ""
             lines.append(f"[{orig_idx} {u.start:.1f}-{u.end:.1f} {u.speaker}] {u.text}{ev_str}{pros_str}")
 
@@ -166,91 +171,131 @@ def process_narrative_pass(
         prompt = PROMPT_TEMPLATE.format(transcript_lines=transcript_text)
         sys_msg = "Label livestream transcript roles and scenes. Output valid JSON only."
 
-        logger.info(f"Running H8 batch {batch_idx+1}/{len(batches)}: {w_start:.1f}s - {w_end:.1f}s ({len(window_utts)} utts)...")
+        logger.info(
+            f"Running H8 batch {batch_idx+1}/{len(batches)} (attempt {attempt+1}): "
+            f"{w_start:.1f}s - {w_end:.1f}s ({len(window_utts)} utts)..."
+        )
 
         parsed = None
-        all_retries: List[str] = []
-        final_meta: Dict[str, Any] = {}
+        t_c = time.perf_counter()
+        # Allow local Ollama fallback once a batch has been requeued (>= 2 attempts)
+        ollama_timeout = 60.0 if attempt >= 2 else 1.0
+        raw_resp = call_llm_cascade(
+            prompt=prompt,
+            system_prompt=sys_msg,
+            timeout=ollama_timeout,
+            preferred_model=model_choice,
+        )
+        meta = get_last_call_meta()
+        retries = list(meta.get("retries", []))
 
-        # First call uses cloud auto cascade (skipping slow 120s local ollama during batching);
-        # if rate-limited, brief backoff and retry Groq directly.
-        for attempt_idx in range(4):
-            if attempt_idx == 1:
-                time.sleep(5.0)
-            elif attempt_idx >= 2:
-                time.sleep(10.0)
-            t_c = time.perf_counter()
-            if attempt_idx == 0:
-                raw_resp = call_llm_cascade(
-                    prompt=prompt,
-                    system_prompt=sys_msg,
-                    timeout=1.0,  # don't stall 25s on local ollama inside cloud batch
-                    preferred_model=model_choice,
-                )
-            else:
-                raw_resp = call_groq(prompt=prompt, system_prompt=sys_msg, timeout=20.0)
-            meta = get_last_call_meta()
-            all_retries.extend(meta.get("retries", []))
-            if not raw_resp:
-                continue
+        if raw_resp:
             try:
                 parsed = json.loads(clean_json_response(raw_resp))
-                final_meta = {
-                    "batch": batch_idx + 1,
-                    "start_s": round(w_start, 1),
-                    "end_s": round(w_end, 1),
-                    "num_utts": len(window_utts),
-                    "provider": meta.get("provider") or model_choice,
-                    "latency_s": meta.get("latency_s") or round(time.perf_counter() - t_c, 2),
-                    "retries": all_retries,
-                    "prompt_tokens": meta.get("prompt_tokens", 0),
-                    "completion_tokens": meta.get("completion_tokens", 0),
-                    "total_tokens": meta.get("total_tokens", 0),
-                    "parsed_ok": True,
-                }
-                break
             except Exception as e:
-                all_retries.append(f"json_parse_err({meta.get('provider')}): {e}")
+                retries.append(f"json_parse_err({meta.get('provider')}): {e}")
                 logger.warning(f"H8 batch {batch_idx+1} JSON parse failed on {meta.get('provider')}: {e}")
+                parsed = None
 
-        if parsed is None:
-            final_meta = {
-                "batch": batch_idx + 1,
-                "start_s": round(w_start, 1),
-                "end_s": round(w_end, 1),
-                "num_utts": len(window_utts),
-                "provider": "failed",
-                "latency_s": 0.0,
-                "retries": all_retries,
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-                "parsed_ok": False,
-            }
+        call_meta = {
+            "batch": batch_idx + 1,
+            "start_s": round(w_start, 1),
+            "end_s": round(w_end, 1),
+            "num_utts": len(window_utts),
+            "provider": (meta.get("provider") or model_choice) if parsed is not None else "failed",
+            "latency_s": (meta.get("latency_s") or round(time.perf_counter() - t_c, 2)) if parsed is not None else 0.0,
+            "retries": retries,
+            "prompt_tokens": meta.get("prompt_tokens", 0) if parsed is not None else 0,
+            "completion_tokens": meta.get("completion_tokens", 0) if parsed is not None else 0,
+            "total_tokens": meta.get("total_tokens", 0) if parsed is not None else 0,
+            "parsed_ok": parsed is not None,
+            "fallback": False,
+        }
+        return batch_idx, parsed, call_meta
 
-        return batch_idx, parsed, final_meta
+    def _rule_based_fallback(window_utts: List[Tuple[int, Utterance]]) -> Scene:
+        w_start = window_utts[0][1].start
+        w_end = window_utts[-1][1].end
+        seen_spks = []
+        for _, u in window_utts:
+            if u.speaker not in seen_spks:
+                seen_spks.append(u.speaker)
+        sample_txt = " / ".join(u.text.strip()[:45] for _, u in window_utts[:3] if u.text.strip())
+        return Scene(
+            start=round(w_start, 2),
+            end=round(w_end, 2),
+            summary=f"Auto fallback segment ({', '.join(seen_spks[:4])}): {sample_txt}",
+            participants=seen_spks,
+            mood="neutral",
+            fallback=True,
+        )
 
     results_by_idx: Dict[int, Optional[Dict[str, Any]]] = {}
-    call_logs: List[Dict[str, Any]] = []
+    fallback_scenes_by_idx: Dict[int, Scene] = {}
+    retries_by_idx: Dict[int, List[str]] = {i: [] for i in range(len(batches))}
+    meta_by_idx: Dict[int, Dict[str, Any]] = {}
 
-    workers = min(max_workers, max(1, len(batches)))
-    if workers == 1:
-        for b_i, b_utts in enumerate(batches):
-            idx, parsed, meta = _run_batch(b_i, b_utts)
-            results_by_idx[idx] = parsed
-            call_logs.append(meta)
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_run_batch, b_i, b_utts) for b_i, b_utts in enumerate(batches)]
-            for fut in as_completed(futs):
-                idx, parsed, meta = fut.result()
-                results_by_idx[idx] = parsed
-                call_logs.append(meta)
+    limiter = get_rate_limiter()
+    pending = deque((b_i, b_utts, 0) for b_i, b_utts in enumerate(batches))
+    max_attempts = 5
+    cur_workers = min(max_workers, max(1, len(batches)))
 
-    call_logs.sort(key=lambda x: x["batch"])
+    while pending:
+        # Never run > 1 concurrent worker per provider once any 429 has arrived
+        if limiter.any_429():
+            cur_workers = 1
+
+        wave_items = []
+        wave_size = min(cur_workers, len(pending))
+        for _ in range(wave_size):
+            wave_items.append(pending.popleft())
+
+        if len(wave_items) == 1:
+            wave_results = [_run_batch(wave_items[0][0], wave_items[0][1], wave_items[0][2])]
+            wave_attempts = {wave_items[0][0]: wave_items[0][2]}
+        else:
+            wave_attempts = {it[0]: it[2] for it in wave_items}
+            with ThreadPoolExecutor(max_workers=len(wave_items)) as pool:
+                futs = [pool.submit(_run_batch, it[0], it[1], it[2]) for it in wave_items]
+                wave_results = [fut.result() for fut in as_completed(futs)]
+
+        for b_i, parsed, c_meta in wave_results:
+            retries_by_idx[b_i].extend(c_meta.get("retries", []))
+            if any("429" in str(r) for r in c_meta.get("retries", [])) or limiter.any_429():
+                cur_workers = 1
+
+            if parsed is not None:
+                results_by_idx[b_i] = parsed
+                c_meta["retries"] = list(retries_by_idx[b_i])
+                c_meta["fallback"] = False
+                meta_by_idx[b_i] = c_meta
+            else:
+                att = wave_attempts[b_i]
+                if att + 1 < max_attempts:
+                    # Never drop: requeue at the end and try again cleanly
+                    logger.warning(f"H8 batch {b_i+1} requeued at end (next attempt {att+2}/{max_attempts})")
+                    pending.append((b_i, batches[b_i], att + 1))
+                else:
+                    # Exhausted all attempts -> explicit rule-based fallback scene
+                    fb_scene = _rule_based_fallback(batches[b_i])
+                    fallback_scenes_by_idx[b_i] = fb_scene
+                    c_meta["provider"] = "rule_fallback"
+                    c_meta["retries"] = list(retries_by_idx[b_i])
+                    c_meta["fallback"] = True
+                    c_meta["parsed_ok"] = False
+                    meta_by_idx[b_i] = c_meta
+
+        # Brief backoff before retrying requeued items when rate limited
+        if pending and all(it[2] > 0 for it in pending):
+            time.sleep(2.0)
+
+    call_logs = [meta_by_idx[i] for i in range(len(batches)) if i in meta_by_idx]
     scenes: List[Scene] = []
 
     for b_i in range(len(batches)):
+        if b_i in fallback_scenes_by_idx:
+            scenes.append(fallback_scenes_by_idx[b_i])
+            continue
         parsed = results_by_idx.get(b_i)
         if not parsed:
             continue
@@ -292,8 +337,10 @@ def process_narrative_pass(
 
     deduped_scenes = _dedupe_scenes(scenes)
     wall_s = round(time.perf_counter() - t_pass_start, 2)
+    fallback_count = sum(1 for c in call_logs if c.get("fallback"))
     LAST_NARRATIVE_STATS = {
         "num_calls": len(call_logs),
+        "fallback_batches": fallback_count,
         "wall_seconds": wall_s,
         "total_prompt_tokens": sum(c["prompt_tokens"] for c in call_logs),
         "total_completion_tokens": sum(c["completion_tokens"] for c in call_logs),
@@ -301,8 +348,8 @@ def process_narrative_pass(
         "calls": call_logs,
     }
     logger.info(
-        f"H8 produced {len(deduped_scenes)} scenes in {wall_s:.2f}s across {len(call_logs)} parallel calls "
-        f"(tokens: prompt={LAST_NARRATIVE_STATS['total_prompt_tokens']}, comp={LAST_NARRATIVE_STATS['total_completion_tokens']})."
+        f"H8 produced {len(deduped_scenes)} scenes in {wall_s:.2f}s across {len(call_logs)} calls "
+        f"(fallbacks={fallback_count}, tokens: prompt={LAST_NARRATIVE_STATS['total_prompt_tokens']}, comp={LAST_NARRATIVE_STATS['total_completion_tokens']})."
     )
     return deduped_scenes
 
@@ -322,6 +369,7 @@ def _dedupe_scenes(scenes: List[Scene], overlap_threshold: float = 0.60) -> List
             # Overlapping heavily: keep longer or combine participants
             prev.end = max(prev.end, curr.end)
             prev.participants = list(set(prev.participants + curr.participants))
+            prev.fallback = bool(prev.fallback or curr.fallback)
         else:
             merged.append(curr)
 

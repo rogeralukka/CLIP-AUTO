@@ -36,6 +36,7 @@ def merge_sentences(
     utterances: List[Utterance],
     max_gap_s: float = 0.8,
     max_len_s: float = 12.0,
+    join_unsure: bool = False,
 ) -> List[Utterance]:
     """Join chopped pieces of one sentence. Returns a new list (inputs untouched)."""
     out: List[Utterance] = []
@@ -43,13 +44,20 @@ def merge_sentences(
         # Safety cap: never allow an input utterance longer than max_len_s
         u_end = min(u.end, u.start + max_len_s) if (u.end - u.start) > max_len_s else u.end
         prev = out[-1] if out else None
+        same_or_unsure = prev is not None and (
+            prev.speaker == u.speaker or (join_unsure and u.speaker == "UNSURE")
+        )
+        live_ok = prev is not None and (
+            prev.live_media == u.live_media
+            or (join_unsure and u.speaker == "UNSURE" and u.live_media == "unknown")
+        )
         if (
             prev is not None
-            and prev.speaker == u.speaker
-            and prev.live_media == u.live_media
-            and 0.0 <= u.start - prev.end < max_gap_s
+            and same_or_unsure
+            and live_ok
+            and 0.0 <= (u.start - prev.end) <= max_gap_s
             and not prev.text.rstrip().endswith(_END_PUNCT)
-            and u_end - prev.start <= max_len_s
+            and (u_end - prev.start) <= max_len_s
         ):
             out[-1] = Utterance(
                 start=prev.start,

@@ -58,6 +58,22 @@ class SpeakerTurn:
         return d
 
 
+_HIGH_ENERGY_EMOTIONS = {"angry", "happy", "surprised", "fearful", "disgusted"}
+_LOW_ENERGY_EMOTIONS = {"sad"}
+
+
+def emotion_energy_label(emotion: str) -> Optional[str]:
+    """Map raw emotion2vec label to streamer-friendly energy bucket: 'hyped' | 'low'."""
+    emo = str(emotion or "").strip().lower()
+    if "/" in emo:
+        emo = emo.split("/")[-1].strip()
+    if emo in _HIGH_ENERGY_EMOTIONS:
+        return "hyped"
+    if emo in _LOW_ENERGY_EMOTIONS:
+        return "low"
+    return None
+
+
 @dataclass
 class Utterance:
     start: float
@@ -121,7 +137,9 @@ class Utterance:
             tag = "[?]"
         how_parts = []
         if self.emotion and self.emotion_confident and self.emotion != "neutral":
-            how_parts.append(f"{self.emotion} {self.emotion_prob:.2f}")
+            energy = emotion_energy_label(self.emotion)
+            if energy:
+                how_parts.append(energy)
         if self.prosody_summary:
             how_parts.append(self.prosody_summary)
         how_str = f"({', '.join(how_parts)})" if how_parts else ""
@@ -137,9 +155,10 @@ class Scene:
     summary: str
     participants: List[str] = field(default_factory=list)
     mood: str = "neutral"
+    fallback: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        d: Dict[str, Any] = {
             "type": "scene",
             "start": round(self.start, 2),
             "end": round(self.end, 2),
@@ -147,6 +166,9 @@ class Scene:
             "participants": self.participants,
             "mood": self.mood,
         }
+        if self.fallback:
+            d["fallback"] = True
+        return d
 
     def format_line(self) -> str:
         """Render human-readable scene line:

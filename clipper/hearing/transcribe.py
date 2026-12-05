@@ -43,18 +43,23 @@ def _match_turn(turns: List[SpeakerTurn], start_s: float, end_s: float) -> Optio
     return best
 
 
+_END_PUNCT = (".", "?", "!", "…", "。", "？", "！")
+
+
 def _align_segment_words(
     raw_words: List[Tuple[float, float, str]],
     turns: List[SpeakerTurn],
     language: str = "en",
     max_word_s: float = 2.0,
-    max_word_gap_s: float = 2.0,
+    max_word_gap_s: float = 3.0,
     max_len_s: float = 12.0,
 ) -> List[Utterance]:
     """Convert raw Whisper (start, end, word_text) items into turn-aligned Utterances.
 
     - Clamps any single word lasting > max_word_s (2.0s) and logs it.
-    - Splits across internal word gaps >= max_word_gap_s (2.0s) so silence bridges aren't glued.
+    - Splits across internal word gaps > max_word_gap_s (3.0s), or >= 2.0s if the
+      previous word ended a sentence (has terminal punctuation). Mid-sentence pauses
+      up to 3.0s between compatible speakers stay joined (12.0s cap).
     - Splits at speaker turn changes, absorbing pieces < 1.0s or < 3 words into neighbors.
     - Caps every emitted utterance at max_len_s (12.0s).
     """
@@ -79,11 +84,22 @@ def _align_segment_words(
     if not words:
         return []
 
-    # Step 1: Split into continuous runs whenever gap between words >= max_word_gap_s
+    # Step 1: Split into continuous runs only at sentence-end >= 2.0s or any gap > max_word_gap_s (3.0s)
     runs: List[List[List[Any]]] = [[words[0]]]
     for w in words[1:]:
         prev_w = runs[-1][-1]
-        if (w[0] - prev_w[1]) >= max_word_gap_s:
+        gap = w[0] - prev_w[1]
+        prev_ended = prev_w[2].rstrip().endswith(_END_PUNCT)
+        run_span = w[1] - runs[-1][0][0]
+        t_prev = _match_turn(turns, prev_w[0], prev_w[1])
+        t_cur = _match_turn(turns, w[0], w[1])
+        same_or_unsure = (
+            t_prev is None
+            or t_cur is None
+            or t_cur.speaker == t_prev.speaker
+            or t_cur.speaker == "UNSURE"
+        )
+        if gap > max_word_gap_s or (gap >= 2.0 and (prev_ended or not same_or_unsure or run_span > max_len_s)):
             runs.append([w])
         else:
             runs[-1].append(w)

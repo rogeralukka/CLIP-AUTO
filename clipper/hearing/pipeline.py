@@ -27,7 +27,7 @@ from .vad import get_speech_intervals
 from .tagger import tag_audio_events
 from .music import classify_music_moods
 from .diarization import diarize_audio, ECAPAEfficiencyExtractor, assign_short_spans_to_neighbors
-from .gallery import identify_speakers
+from .gallery import identify_speakers, rescore_utterances_against_gallery, load_voice_gallery
 from .media_classifier import classify_live_vs_media
 from .transcribe import transcribe_and_align
 from .emotion import extract_utterance_emotions
@@ -291,10 +291,37 @@ def run_hearing_pipeline(
             t.live_media = "unknown"
             t.live_media_confidence = "none"
 
-    # 8. H6 Speech Transcription (faster-whisper large-v3-turbo), then join chopped sentences
+    # 8. H6 Speech Transcription (faster-whisper large-v3-turbo)
     utterances = stage("H6: Transcription", lambda: transcribe_and_align(vocals_wav, turns))
     n_raw = len(utterances)
-    utterances = merge_sentences(utterances)
+
+    # 8b. Re-score individual UNSURE and VOICE_* utterances (>= 0.8s voiced) against streamer gallery
+    target_streamer = (streamer or "SPEED").upper()
+    has_ambiguous_utts = any(u.speaker == "UNSURE" or u.speaker.startswith("VOICE_") for u in utterances)
+    rescore_stats: Dict[str, Any] = {}
+    if has_ambiguous_utts and target_streamer in load_voice_gallery():
+        def _rescore_utterances():
+            nonlocal rescore_stats
+            extractor = ECAPAEfficiencyExtractor()
+            try:
+                rescore_stats = rescore_utterances_against_gallery(
+                    utterances,
+                    y_voc=y_voc,
+                    sr=16000,
+                    extractor=extractor,
+                    speech_spans=speech_spans,
+                    target_name=target_streamer,
+                    matched_gallery_speakers=matched_gallery,
+                )
+            finally:
+                del extractor
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        stage("H4b: Utterance Rescore", _rescore_utterances)
+
+    # Join chopped mid-sentence pieces (including UNSURE continuations within 3s)
+    utterances = merge_sentences(utterances, max_gap_s=3.0, join_unsure=True)
     logger.info(f"Sentence merge: {n_raw} Whisper pieces -> {len(utterances)} utterances")
 
     # 9. H7 Speech Emotion (emotion2vec+ base)
@@ -397,6 +424,7 @@ def run_hearing_pipeline(
         "num_events": len(sound_events),
         "stage_timings": stage_timings,
         "stage_vram": stage_vram,
+        "rescore_stats": rescore_stats,
         "narrative_stats": dict(getattr(_narr_mod, "LAST_NARRATIVE_STATS", {}) or {}),
         "jsonl_path": jsonl_path,
         "txt_path": txt_path,

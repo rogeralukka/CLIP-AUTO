@@ -111,14 +111,24 @@ def main():
         print(f"  {stage:<25}: GPU peak {_mb(v.get('gpu_peak_mb'))} | torch peak {_mb(v.get('torch_peak_mb'))}"
               f" | left after {_mb(v.get('after_reserved_mb'))}")
 
+    rs = summary.get("rescore_stats") or {}
+    if rs and rs.get("clusters"):
+        print(f"\nUtterance-level Gallery Rescore ({rs.get('target')}): "
+              f"direct={rs.get('promoted_direct', 0)}, neighbor={rs.get('promoted_neighbor', 0)}")
+        for spk in sorted(rs["clusters"].keys()):
+            st = rs["clusters"][spk]
+            if spk in ("VOICE_A", "VOICE_F", "UNSURE") or st.get("ge_direct", 0) > 0:
+                print(f"  {spk:<10}: {st['ge_direct']}/{st['scored']} scored >= 0.38 "
+                      f"({st['pct_scored_ge_direct']:.1f}% of scored, {st['pct_all_ge_direct']:.1f}% of {st['total']} all)")
+
     ns = summary.get("narrative_stats") or {}
     if ns:
         print(f"\nH8 Narrative LLM Stats: {ns.get('num_calls', 0)} calls in {ns.get('wall_seconds', 0):.2f}s "
-              f"(tokens: prompt={ns.get('total_prompt_tokens', 0)}, comp={ns.get('total_completion_tokens', 0)})")
+              f"(fallbacks={ns.get('fallback_batches', 0)}, tokens: prompt={ns.get('total_prompt_tokens', 0)}, comp={ns.get('total_completion_tokens', 0)})")
         for c in ns.get("calls", []):
             print(f"  batch {c.get('batch')}: {c.get('start_s')}s-{c.get('end_s')}s ({c.get('num_utts')} utts) "
                   f"| {c.get('provider')} | {c.get('latency_s')}s | tok={c.get('total_tokens')} "
-                  f"| retries={c.get('retries')}")
+                  f"| fallback={c.get('fallback', False)} | retries={c.get('retries')}")
 
 
 if __name__ == "__main__":

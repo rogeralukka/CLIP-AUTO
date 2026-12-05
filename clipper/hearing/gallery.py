@@ -13,10 +13,10 @@ from __future__ import annotations
 import os
 import json
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
-from .models import SpeakerTurn
+from .models import SpeakerTurn, Utterance
 
 logger = logging.getLogger("clipper.hearing.gallery")
 
@@ -256,3 +256,155 @@ def identify_speakers(
             t.speaker = final_name
 
     return resolved
+
+
+def _extract_voiced_audio(
+    start_s: float,
+    end_s: float,
+    y_voc: np.ndarray,
+    sr: int,
+    speech_spans: Optional[List[Tuple[float, float]]] = None,
+) -> np.ndarray:
+    """Concatenate VAD-voiced audio inside [start_s, end_s] (or whole slice if no VAD spans)."""
+    s_i = max(0, int(start_s * sr))
+    e_i = min(len(y_voc), int(end_s * sr))
+    if e_i <= s_i:
+        return np.zeros(0, dtype=np.float32)
+    if not speech_spans:
+        return y_voc[s_i:e_i]
+    parts = []
+    for vs, ve in speech_spans:
+        if ve <= start_s:
+            continue
+        if vs >= end_s:
+            break
+        ov_s = max(start_s, vs)
+        ov_e = min(end_s, ve)
+        if ov_e > ov_s:
+            a = max(0, int(ov_s * sr))
+            b = min(len(y_voc), int(ov_e * sr))
+            if b > a:
+                parts.append(y_voc[a:b])
+    if not parts:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(parts)
+
+
+def rescore_utterances_against_gallery(
+    utterances: List[Utterance],
+    y_voc: Optional[np.ndarray],
+    sr: int,
+    extractor: Any,
+    speech_spans: Optional[List[Tuple[float, float]]] = None,
+    target_name: str = "SPEED",
+    gallery_dir: str = VOICES_DIR,
+    direct_threshold: Optional[float] = None,
+    neighbor_threshold: float = 0.30,
+    neighbor_gap_s: float = 3.0,
+    min_voiced_s: float = 0.8,
+    matched_gallery_speakers: Optional[set] = None,
+) -> Dict[str, Any]:
+    """Re-score each UNSURE and VOICE_* utterance individually against `target_name`.
+
+    Mixed clusters drag their mean ECAPA centroid below threshold. Scoring each
+    utterance on its own voiced frames (>= min_voiced_s) recovers Speed lines:
+      - score >= direct_threshold (default voice_match_threshold 0.38) -> target_name
+      - score >= neighbor_threshold (0.30) AND nearest utterance on either side
+        within neighbor_gap_s (3.0s) is target_name -> target_name
+    Also reports per-cluster >= direct_threshold percentages before relabeling.
+    """
+    thr_cfg, _ = _match_threshold()
+    direct_thr = thr_cfg if direct_threshold is None else direct_threshold
+
+    gallery = load_voice_gallery(gallery_dir)
+    if not utterances or y_voc is None or extractor is None or target_name not in gallery:
+        return {"target": target_name, "rescored": 0, "promoted_direct": 0, "promoted_neighbor": 0, "clusters": {}}
+
+    target_emb = gallery[target_name]
+    min_samples = int(min_voiced_s * sr)
+
+    sorted_utts = sorted(utterances, key=lambda u: u.start)
+    scores: Dict[int, float] = {}
+    orig_speakers: Dict[int, str] = {i: u.speaker for i, u in enumerate(sorted_utts)}
+
+    for i, u in enumerate(sorted_utts):
+        if u.speaker != "UNSURE" and not u.speaker.startswith("VOICE_"):
+            continue
+        voiced = _extract_voiced_audio(u.start, u.end, y_voc, sr, speech_spans)
+        if len(voiced) < min_samples:
+            continue
+        emb = extractor.extract_embedding(voiced)
+        if emb is None:
+            continue
+        norm = float(np.linalg.norm(emb))
+        if norm <= 1e-6:
+            continue
+        scores[i] = float(np.dot(emb / norm, target_emb))
+
+    # Per-cluster breakdown prior to relabeling (how much of each VOICE_x is actually Speed)
+    cluster_stats: Dict[str, Dict[str, Any]] = {}
+    for i, u in enumerate(sorted_utts):
+        spk = orig_speakers[i]
+        if not spk.startswith("VOICE_") and spk != "UNSURE":
+            continue
+        st = cluster_stats.setdefault(spk, {"total": 0, "scored": 0, "ge_direct": 0, "pct_scored_ge_direct": 0.0, "pct_all_ge_direct": 0.0})
+        st["total"] += 1
+        if i in scores:
+            st["scored"] += 1
+            if scores[i] >= direct_thr:
+                st["ge_direct"] += 1
+    for spk, st in cluster_stats.items():
+        if st["scored"] > 0:
+            st["pct_scored_ge_direct"] = round(st["ge_direct"] / st["scored"] * 100.0, 1)
+        if st["total"] > 0:
+            st["pct_all_ge_direct"] = round(st["ge_direct"] / st["total"] * 100.0, 1)
+
+    promoted_direct = 0
+    for i, sc in scores.items():
+        if sc >= direct_thr:
+            u = sorted_utts[i]
+            u.speaker = target_name
+            u.live_media = "live"
+            u.live_media_confidence = "voice"
+            promoted_direct += 1
+
+    # Neighbor rescue: nearest utterance within neighbor_gap_s on either side is target_name
+    promoted_neighbor = 0
+    changed = True
+    while changed:
+        changed = False
+        for i, sc in scores.items():
+            u = sorted_utts[i]
+            if u.speaker == target_name or sc < neighbor_threshold:
+                continue
+            candidates: List[Tuple[float, Utterance]] = []
+            if i > 0:
+                gap_l = u.start - sorted_utts[i - 1].end
+                if 0.0 <= gap_l <= neighbor_gap_s:
+                    candidates.append((gap_l, sorted_utts[i - 1]))
+            if i + 1 < len(sorted_utts):
+                gap_r = sorted_utts[i + 1].start - u.end
+                if 0.0 <= gap_r <= neighbor_gap_s:
+                    candidates.append((gap_r, sorted_utts[i + 1]))
+            if candidates:
+                candidates.sort(key=lambda p: p[0])
+                nearest_u = candidates[0][1]
+                if nearest_u.speaker == target_name:
+                    u.speaker = target_name
+                    u.live_media = "live"
+                    u.live_media_confidence = "voice"
+                    promoted_neighbor += 1
+                    changed = True
+
+    if matched_gallery_speakers is not None and (promoted_direct > 0 or promoted_neighbor > 0):
+        matched_gallery_speakers.add(target_name)
+
+    return {
+        "target": target_name,
+        "direct_threshold": direct_thr,
+        "neighbor_threshold": neighbor_threshold,
+        "rescored": len(scores),
+        "promoted_direct": promoted_direct,
+        "promoted_neighbor": promoted_neighbor,
+        "clusters": cluster_stats,
+    }
