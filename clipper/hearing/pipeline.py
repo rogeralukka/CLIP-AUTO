@@ -140,6 +140,9 @@ def run_hearing_pipeline(
     preferred_llm_model: Optional[str] = None,
     streamer: Optional[str] = None,
     fresh_stems: bool = False,
+    video_path: Optional[str] = None,
+    video_start_s: Optional[float] = None,
+    video_end_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute complete Hearing Engine (H1-H8) sequentially over input audio.
 
@@ -292,7 +295,14 @@ def run_hearing_pipeline(
             t.live_media_confidence = "none"
 
     # 8. H6 Speech Transcription (faster-whisper large-v3-turbo)
-    utterances = stage("H6: Transcription", lambda: transcribe_and_align(vocals_wav, turns))
+    import inspect
+    _ta_params = inspect.signature(transcribe_and_align).parameters
+    if "speech_spans" in _ta_params:
+        utterances = stage("H6: Transcription", lambda: transcribe_and_align(
+            vocals_wav, turns, speech_spans=speech_spans, vocals_audio=y_voc, sr=16000,
+        ))
+    else:
+        utterances = stage("H6: Transcription", lambda: transcribe_and_align(vocals_wav, turns))
     n_raw = len(utterances)
 
     # 8b. Re-score individual UNSURE and VOICE_* utterances (>= 0.8s voiced) against streamer gallery
@@ -370,6 +380,42 @@ def run_hearing_pipeline(
                 u.emotion_confident = False
     stage("H7: Prosody", _prosody)
 
+    # 10b. M2 Sight Engine (optional when video stream / --video is available)
+    sight_result: Dict[str, Any] = {}
+    sight_summary: Dict[str, Any] = {}
+    active_video = video_path
+    v_start = video_start_s if video_start_s is not None else (start_s if video_path is None else None)
+    v_end = video_end_s if video_end_s is not None else (end_s if video_path is None else None)
+    try:
+        from clipper.sight import run_sight_pipeline, apply_sight_to_scenes, has_video_stream
+        if active_video is None and has_video_stream(input_media):
+            active_video = input_media
+        if active_video and os.path.isfile(active_video):
+            sight_result = run_sight_pipeline(
+                video_path=active_video,
+                output_dir=output_dir,
+                utterances=utterances,
+                stage_runner=stage,
+                start_s=v_start,
+                end_s=v_end,
+                fps=2.0,
+                streamer_name=target_streamer,
+                mode=mode,
+            )
+            sight_summary = {
+                "frames": sight_result.get("frames", 0),
+                "fps": sight_result.get("fps", 2.0),
+                "face_stats": sight_result.get("face_stats", {}),
+                "person_stats": sight_result.get("person_stats", {}),
+                "cutscene_stats": sight_result.get("cutscene_stats", {}),
+                "fusion_stats": sight_result.get("fusion_stats", {}),
+            }
+            sight_path = os.path.join(output_dir, "sight_summary.json")
+            with open(sight_path, "w", encoding="utf-8") as fs:
+                json.dump(sight_summary, fs, indent=2)
+    except Exception as e:
+        logger.warning(f"M2 Sight pipeline skipped/failed cleanly: {e}")
+
     # 11. H8 Meaning, Roles & Scene Grouping (LLM Pass)
     scenes = stage("H8: Narrative LLM", lambda: process_narrative_pass(
         utterances=utterances,
@@ -377,6 +423,12 @@ def run_hearing_pipeline(
         music_moods=music_moods,
         preferred_model=preferred_llm_model,
     ))
+    if sight_result:
+        try:
+            from clipper.sight import apply_sight_to_scenes
+            apply_sight_to_scenes(scenes, sight_result)
+        except Exception as e:
+            logger.debug(f"Scene sight annotation skipped: {e}")
 
     total_wall_time = round(time.perf_counter() - start_time_wall, 2)
 
@@ -425,6 +477,7 @@ def run_hearing_pipeline(
         "stage_timings": stage_timings,
         "stage_vram": stage_vram,
         "rescore_stats": rescore_stats,
+        "sight_summary": sight_summary,
         "narrative_stats": dict(getattr(_narr_mod, "LAST_NARRATIVE_STATS", {}) or {}),
         "jsonl_path": jsonl_path,
         "txt_path": txt_path,

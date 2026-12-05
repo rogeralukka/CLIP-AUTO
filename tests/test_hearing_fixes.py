@@ -420,3 +420,32 @@ def test_rate_limiter_429_workers_drop_and_fallback_scene(monkeypatch):
     assert scenes[0].fallback is True
     assert scenes[0].to_dict().get("fallback") is True
     assert N.LAST_NARRATIVE_STATS["fallback_batches"] == 1
+
+
+def test_whisper_repeat_loop_dropped_when_non_speech():
+    pytest.importorskip("torch")
+    from clipper.hearing.transcribe import _align_segment_words
+
+    turns = [SpeakerTurn(0.0, 20.0, "SPEED")]
+    # Fake "Beep x6" sits in 2.0-5.0s (no VAD speech), while real speech sits in 0.0-1.5s and 5.2-7.5s;
+    # Real repeated "No x5" sits inside 10.0-13.0s VAD speech and must be preserved.
+    speech_spans = [(0.0, 1.5), (5.2, 7.5), (10.0, 13.0)]
+    raw_words_beep = [
+        (0.1, 0.5, " iPhone"), (0.5, 0.9, " 6,"), (0.9, 1.3, " bro"),
+        (2.1, 2.5, " Beep,"), (2.5, 2.9, " beep,"), (2.9, 3.3, " beep,"),
+        (3.3, 3.7, " beep,"), (3.7, 4.1, " beep,"), (4.1, 4.5, " beep"),
+        (5.3, 5.7, " Map"), (5.7, 6.2, " updated."),
+    ]
+    utts = _align_segment_words(raw_words_beep, turns, speech_spans=speech_spans)
+    joined = " ".join(u.text for u in utts)
+    assert "beep" not in joined.lower()
+    assert "iPhone 6, bro" in joined
+    assert "Map updated." in joined
+
+    raw_words_real = [
+        (10.1, 10.6, " No,"), (10.6, 11.1, " no,"), (11.1, 11.6, " no,"),
+        (11.6, 12.1, " no,"), (12.1, 12.6, " no"),
+    ]
+    utts_real = _align_segment_words(raw_words_real, turns, speech_spans=speech_spans)
+    assert len(utts_real) == 1
+    assert utts_real[0].text.lower().count("no") == 5

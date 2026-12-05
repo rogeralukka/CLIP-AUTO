@@ -93,6 +93,7 @@ class Utterance:
     music_context: Optional[str] = None
     live_media_confidence: str = "low"
     raw_sound_live_media: Optional[str] = None
+    sight_evidence: Optional[str] = None
     # raw model guess is kept in `emotion`; this says whether it is worth showing
     # (unusual for this speaker AND the voice itself changed)
     emotion_confident: bool = True
@@ -119,6 +120,8 @@ class Utterance:
         }
         if self.raw_sound_live_media is not None:
             d["raw_sound_live_media"] = self.raw_sound_live_media
+        if self.sight_evidence:
+            d["sight_evidence"] = self.sight_evidence
         if self.music_context:
             d["music_context"] = self.music_context
         return d
@@ -129,7 +132,9 @@ class Utterance:
         """
         ts = format_timestamp(self.start)
         tag = "[live, mic]" if self.live_media == "live" else "[media]"
-        if self.live_media_confidence == "voice":
+        if self.live_media_confidence == "sight":
+            tag = "[live, face]" if self.live_media == "live" else "[media, sight]"
+        elif self.live_media_confidence == "voice":
             tag = "[live, voice]" if self.live_media == "live" else "[?]"
         elif self.live_media_confidence == "low":
             tag = "[live?]" if self.live_media == "live" else "[media?]"
@@ -156,6 +161,9 @@ class Scene:
     participants: List[str] = field(default_factory=list)
     mood: str = "neutral"
     fallback: bool = False
+    scene_type: Optional[str] = None      # "gameplay" | "cutscene" | "irl"
+    people_count: Optional[int] = None
+    shot_cuts: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -168,12 +176,19 @@ class Scene:
         }
         if self.fallback:
             d["fallback"] = True
+        if self.scene_type is not None:
+            d["scene_type"] = self.scene_type
+        if self.people_count is not None:
+            d["people_count"] = self.people_count
+        if self.shot_cuts is not None:
+            d["shot_cuts"] = self.shot_cuts
         return d
 
     def format_line(self) -> str:
-        """Render human-readable scene line:
-        01:11:40-01:12:30  SCENE: emotional cutscene, Speed goes quiet then reacts in shock
-        """
+        """Render human-readable scene line."""
         ts_s = format_timestamp(self.start)
         ts_e = format_timestamp(self.end)
+        if self.scene_type:
+            ppl = f", {self.people_count} ppl" if self.people_count is not None else ""
+            return f"{ts_s}-{ts_e}  SCENE [{self.scene_type}{ppl}]: {self.summary}"
         return f"{ts_s}-{ts_e}  SCENE: {self.summary}"

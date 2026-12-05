@@ -7,9 +7,11 @@ Adheres strictly to Rule R4: loads model, transcribes, flushes VRAM to 0.
 from __future__ import annotations
 
 import os
+import re
 import gc
 import logging
 from typing import List, Tuple, Dict, Any, Optional
+import numpy as np
 import torch
 
 from .models import Utterance, SpeakerTurn
@@ -46,6 +48,88 @@ def _match_turn(turns: List[SpeakerTurn], start_s: float, end_s: float) -> Optio
 _END_PUNCT = (".", "?", "!", "…", "。", "？", "！")
 
 
+def _vad_overlap(s: float, e: float, speech_spans: List[Tuple[float, float]]) -> float:
+    ov = 0.0
+    for vs, ve in speech_spans:
+        if ve <= s:
+            continue
+        if vs >= e:
+            break
+        ov += max(0.0, min(e, ve) - max(s, vs))
+    return ov
+
+
+def _drop_hallucinated_repeat_loops(
+    words: List[List[Any]],
+    speech_spans: Optional[List[Tuple[float, float]]] = None,
+    vocals_audio: Optional[np.ndarray] = None,
+    sr: int = 16000,
+    min_repeat: int = 4,
+    min_vad_frac: float = 0.60,
+    min_rms_db: float = -25.0,
+) -> List[List[Any]]:
+    """Drop consecutive 4+ word repetition runs when not backed by audio speech."""
+    if len(words) < min_repeat or (speech_spans is None and vocals_audio is None):
+        return words
+
+    norms = [re.sub(r"[^\w']", "", str(w[2])).lower() for w in words]
+    kept: List[List[Any]] = []
+    i = 0
+    n = len(words)
+
+    while i < n:
+        if not norms[i]:
+            kept.append(words[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < n and norms[j] == norms[i]:
+            j += 1
+
+        if (j - i) >= min_repeat:
+            rs, re_t = float(words[i][0]), float(words[j - 1][1])
+            rdur = max(re_t - rs, 1e-6)
+            drop = False
+
+            if speech_spans is not None:
+                span_frac = _vad_overlap(rs, re_t, speech_spans) / rdur
+                word_hits = sum(
+                    1 for w in words[i:j]
+                    if (_vad_overlap(float(w[0]), float(w[1]), speech_spans) / max(float(w[1]) - float(w[0]), 1e-6)) >= 0.50
+                )
+                word_frac = word_hits / (j - i)
+                if span_frac < min_vad_frac or word_frac < min_vad_frac:
+                    drop = True
+
+            if not drop and vocals_audio is not None and len(vocals_audio) > 0:
+                a_i, b_i = max(0, int(rs * sr)), min(len(vocals_audio), int(re_t * sr))
+                seg = vocals_audio[a_i:b_i]
+                if len(seg) == 0:
+                    drop = True
+                else:
+                    seg_rms = 20.0 * float(np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9))
+                    active_words = 0
+                    for w in words[i:j]:
+                        wa, wb = max(0, int(float(w[0]) * sr)), min(len(vocals_audio), int(float(w[1]) * sr))
+                        ws_arr = vocals_audio[wa:wb]
+                        if len(ws_arr) > 0:
+                            wdb = 20.0 * float(np.log10(np.sqrt(np.mean(ws_arr ** 2)) + 1e-9))
+                            if wdb >= min_rms_db:
+                                active_words += 1
+                    if seg_rms < min_rms_db or (active_words / (j - i)) < min_vad_frac:
+                        drop = True
+
+            if drop:
+                logger.info(f"Dropped Whisper repeat loop ({j-i}x {norms[i]!r} at {rs:.2f}s-{re_t:.2f}s)")
+                i = j
+                continue
+
+        kept.extend(words[i:j])
+        i = j
+
+    return kept
+
+
 def _align_segment_words(
     raw_words: List[Tuple[float, float, str]],
     turns: List[SpeakerTurn],
@@ -53,6 +137,9 @@ def _align_segment_words(
     max_word_s: float = 2.0,
     max_word_gap_s: float = 3.0,
     max_len_s: float = 12.0,
+    speech_spans: Optional[List[Tuple[float, float]]] = None,
+    vocals_audio: Optional[np.ndarray] = None,
+    sr: int = 16000,
 ) -> List[Utterance]:
     """Convert raw Whisper (start, end, word_text) items into turn-aligned Utterances.
 
@@ -81,6 +168,9 @@ def _align_segment_words(
                 we = new_we
         words.append([ws, we, wt])
 
+    words = _drop_hallucinated_repeat_loops(
+        words, speech_spans=speech_spans, vocals_audio=vocals_audio, sr=sr,
+    )
     if not words:
         return []
 
@@ -187,6 +277,9 @@ def transcribe_and_align(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     compute_type: str = "float16",
     hotwords: Optional[str] = None,
+    speech_spans: Optional[List[Tuple[float, float]]] = None,
+    vocals_audio: Optional[np.ndarray] = None,
+    sr: int = 16000,
 ) -> List[Utterance]:
     """Transcribe audio with faster-whisper and align sentences to speaker turns.
 
@@ -254,7 +347,10 @@ def transcribe_and_align(
                 (float(w.start), float(w.end), getattr(w, "word", ""))
                 for w in seg_words
             ]
-            utterances.extend(_align_segment_words(raw_words, turns, language=lang))
+            utterances.extend(_align_segment_words(
+                raw_words, turns, language=lang,
+                speech_spans=speech_spans, vocals_audio=vocals_audio, sr=sr,
+            ))
 
         logger.info(f"faster-whisper produced {len(utterances)} aligned utterances.")
         return utterances

@@ -54,6 +54,9 @@ def main():
                         help="Whose stream this is, e.g. SPEED. Matches/enrolls that voice in data/voices. Leave out for anyone else.")
     parser.add_argument("--llm-model", default=None, help="Preferred LLM model for narrative pass")
     parser.add_argument("--fresh-stems", action="store_true", help="Re-run Demucs stem separation instead of reusing cache")
+    parser.add_argument("--video", default=None, help="Optional video file for M2 Sight Engine (2 fps visual analysis)")
+    parser.add_argument("--video-start", default=None, help="Start offset inside --video (if different from audio --start)")
+    parser.add_argument("--video-end", default=None, help="End offset inside --video (if different from audio --end)")
 
     args = parser.parse_args()
     if args.diarizer is None:
@@ -65,10 +68,14 @@ def main():
 
     start_s = _parse_hms(args.start)
     end_s = _parse_hms(args.end)
+    v_start_s = _parse_hms(args.video_start)
+    v_end_s = _parse_hms(args.video_end)
 
     print("=" * 80)
     print("CLIP AUTO - MILESTONE M1 HEARING ENGINE")
     print(f"Input: {args.input}")
+    if args.video:
+        print(f"Video (M2 Sight): {args.video}")
     print(f"Time Range: {args.start or '00:00:00'} -> {args.end or 'EOF'}")
     print(f"Mode: {args.mode}")
     print("=" * 80)
@@ -83,6 +90,9 @@ def main():
         preferred_llm_model=args.llm_model,
         streamer=args.streamer,
         fresh_stems=args.fresh_stems,
+        video_path=args.video,
+        video_start_s=v_start_s,
+        video_end_s=v_end_s,
     )
 
     print("\n" + "=" * 80)
@@ -120,6 +130,19 @@ def main():
             if spk in ("VOICE_A", "VOICE_F", "UNSURE") or st.get("ge_direct", 0) > 0:
                 print(f"  {spk:<10}: {st['ge_direct']}/{st['scored']} scored >= 0.38 "
                       f"({st['pct_scored_ge_direct']:.1f}% of scored, {st['pct_all_ge_direct']:.1f}% of {st['total']} all)")
+
+    ss = summary.get("sight_summary") or {}
+    if ss and ss.get("frames"):
+        fs = ss.get("fusion_stats") or {}
+        print(f"\nM2 Sight Engine ({ss.get('frames')} frames @ {ss.get('fps', 2.0):g} fps):")
+        print(f"  UNSURE: {fs.get('unsure_before', '?')} -> {fs.get('unsure_after', '?')} | "
+              f"lines settled by sight={fs.get('num_changed', 0)} {fs.get('by_reason', {})}")
+        cs = ss.get("cutscene_stats") or {}
+        ps = ss.get("person_stats") or {}
+        fc = ss.get("face_stats") or {}
+        print(f"  facecam={fc.get('facecam_box')} | mouth_moving_frames={fc.get('mouth_moving_frames')} | "
+              f"mean_people={ps.get('mean_people')} | scenes: gameplay={cs.get('gameplay_frames')}, "
+              f"cutscene={cs.get('cutscene_frames')}, irl={cs.get('irl_frames')}, shots={cs.get('shot_cuts')}")
 
     ns = summary.get("narrative_stats") or {}
     if ns:
