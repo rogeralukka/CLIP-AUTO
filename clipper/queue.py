@@ -154,10 +154,13 @@ def fetch_oembed_title(url: str, job_id: str):
             data = json.loads(resp.read().decode())
             title = data.get("title")
             thumb = data.get("thumbnail_url")
+            author = data.get("author_name")
             if title:
                 def _update(jobs):
                     if job_id in jobs:
                         jobs[job_id]["title"] = title
+                        if author:
+                            jobs[job_id]["channel"] = author   # the streamer, used to route clips to accounts
                         if thumb:
                             jobs[job_id]["thumbnail"] = thumb
                 mutate_jobs(_update)

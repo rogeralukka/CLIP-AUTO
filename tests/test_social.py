@@ -199,9 +199,11 @@ class TestPlatformPayloads(Base):
         clip = self.clip()
         init = MagicMock()
         init.json.return_value = {"data": {"publish_id": "p1", "upload_url": "https://up"}, "error": {"code": "ok"}}
-        with patch("requests.post", return_value=init) as post, patch("requests.put", return_value=MagicMock(status_code=200)):
+        with patch("requests.post", return_value=init) as post, patch("requests.put", return_value=MagicMock(status_code=200)), \
+                patch.object(social.time, "sleep", lambda s: None):
             r = social.upload_to_tiktok(aid, clip, "hello")
-        body = post.call_args.kwargs["json"]
+        # the post call that started the upload (others ask for privacy options / status)
+        body = next(c.kwargs["json"] for c in post.call_args_list if str(c.args[0]).endswith("/video/init/"))
         self.assertEqual(body["post_info"]["privacy_level"], "SELF_ONLY")
         self.assertNotIn("schedule_time", body["post_info"])
         self.assertEqual(r["status"], social.UPLOADED_PRIVATE)

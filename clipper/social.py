@@ -124,11 +124,15 @@ def get_account(account_id: str) -> Optional[Dict[str, Any]]:
 def upsert_account(account_id: Optional[str], data: Dict[str, Any]) -> str:
     """Create or update an account. Only names, handles, limit and times are stored here."""
     accounts = load_accounts()
-    aid = (account_id or "").strip() or f"acc_{int(time.time())}"
+    aid = (account_id or "").strip() or f"acc_{uuid.uuid4().hex[:8]}"   # unique even when made in the same second
     acc = accounts.get(aid, {})
-    for k in ("name", "max_clips_per_day", "schedule_slots", "chrome_profile"):
+    for k in ("name", "max_clips_per_day", "schedule_slots", "chrome_profile", "tiktok_mode"):
         if k in data and data[k] not in (None, ""):
             acc[k] = data[k]
+    if "streamers" in data and data["streamers"] is not None:
+        raw = data["streamers"]
+        items = raw if isinstance(raw, list) else str(raw).split(",")
+        acc["streamers"] = [x.strip() for x in items if str(x).strip()]
     if isinstance(data.get("platforms"), dict):
         plats = acc.get("platforms") or _empty_platforms()
         for p in PLATFORMS:
@@ -145,6 +149,10 @@ def upsert_account(account_id: Optional[str], data: Dict[str, Any]) -> str:
     acc.setdefault("max_clips_per_day", 4)
     acc.setdefault("schedule_slots", list(DEFAULT_SLOTS))
     acc.setdefault("chrome_profile", "")
+    acc.setdefault("streamers", [])
+    acc.setdefault("tiktok_mode", "direct")
+    if acc["tiktok_mode"] not in ("direct", "drafts"):
+        acc["tiktok_mode"] = "direct"
     acc.setdefault("platforms", _empty_platforms())
     acc["max_clips_per_day"] = max(1, min(20, int(acc["max_clips_per_day"])))
     accounts[aid] = acc
@@ -210,11 +218,15 @@ def delete_account(account_id: str) -> bool:
         return False
     del accounts[account_id]
     save_accounts(accounts)
-    for p in PLATFORMS:
+    for p in PLATFORMS + ("meta_login",):
         try:
             os.remove(_token_path(account_id, p))
         except OSError:
             pass
+    try:
+        os.remove(os.path.join(TOKENS_DIR, f"yt_token_{account_id}.json"))
+    except OSError:
+        pass
     return True
 
 
@@ -246,11 +258,28 @@ def load_credentials(account_id: str, platform: str) -> Dict[str, Any]:
 
 
 def disconnect(account_id: str, platform: str) -> bool:
-    try:
-        os.remove(_token_path(account_id, platform))
-        return True
-    except OSError:
-        return False
+    paths = [_token_path(account_id, platform)]
+    if platform == "youtube":
+        paths += [os.path.join(TOKENS_DIR, f"yt_token_{account_id}.json"), _token_path(account_id, "youtube_meta")]
+    removed = False
+    for path in paths:
+        try:
+            os.remove(path)
+            removed = True
+        except OSError:
+            pass
+    return removed
+
+
+def streamer_from_url(url: str) -> str:
+    """The channel name in a Twitch / Kick / YouTube @handle link, or ''."""
+    import re
+    u = (url or "").strip()
+    m = re.search(r"(?:twitch\.tv|kick\.com)/([A-Za-z0-9_]+)", u)
+    if m and m.group(1).lower() not in ("videos", "video", "clip", "clips"):
+        return m.group(1)
+    m = re.search(r"youtube\.com/@([A-Za-z0-9_.-]+)", u)
+    return m.group(1) if m else ""
 
 
 def connection_state(account_id: str) -> Dict[str, bool]:
@@ -265,6 +294,37 @@ def connection_state(account_id: str) -> Dict[str, bool]:
         "facebook": bool(fb.get("access_token") and fb.get("page_id")),
         "tiktok": bool(tt.get("access_token")),
     }
+
+
+def connection_info(account_id: str) -> Dict[str, Dict[str, Any]]:
+    """Per platform: connected?, the connected channel/page/@name, and a warning if the login
+    runs out soon. Shown on the account so you can see which real account each one posts to."""
+    state = connection_state(account_id)
+    out: Dict[str, Dict[str, Any]] = {}
+    now = time.time()
+    for p in PLATFORMS:
+        c = load_credentials(account_id, p) if p != "youtube" else load_credentials(account_id, "youtube_meta")
+        info: Dict[str, Any] = {"connected": bool(state.get(p)), "name": c.get("name", ""), "warn": ""}
+        exp = c.get("expires_at")
+        if p == "tiktok":
+            exp = c.get("refresh_expires_at") or exp
+        try:
+            exp = int(float(exp)) if exp not in (None, "") else None
+        except ValueError:
+            exp = None
+        if state.get(p) and exp:
+            days = (exp - now) / 86400
+            info["expires_at"] = exp
+            if days < 0:
+                info["warn"] = "Login ran out. Connect again."
+            elif days < 7:
+                info["warn"] = f"Login runs out in {max(1, int(days))} day(s). Connect again to renew it."
+        if state.get(p) and p in ("instagram", "facebook") and c.get("via") != "oauth":
+            info["warn"] = info["warn"] or "Connected with a pasted token. Use Connect so Studio can see when it runs out."
+        if p == "tiktok" and state.get(p) and not c.get("refresh_token"):
+            info["warn"] = info["warn"] or "Pasted token: TikTok tokens last 24 h. Use Connect so Studio can renew it."
+        out[p] = info
+    return out
 
 
 def has_client_secret() -> bool:
@@ -424,22 +484,33 @@ def connect_youtube(account_id: str) -> None:
     from google_auth_oauthlib.flow import InstalledAppFlow
     if not has_client_secret():
         raise FileNotFoundError("Google client file missing. Add it first (Publish -> account -> Auto-upload).")
-    flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, ["https://www.googleapis.com/auth/youtube.upload"])
+    flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, YT_SCOPES)
     creds = flow.run_local_server(port=0, prompt="consent")
     os.makedirs(TOKENS_DIR, exist_ok=True)
     with open(os.path.join(TOKENS_DIR, f"yt_token_{account_id}.json"), "w", encoding="utf-8") as f:
         f.write(creds.to_json())
+    # which channel this login posts to (so many accounts can't get mixed up)
+    try:
+        yt = _youtube_service(account_id)
+        items = yt.channels().list(part="snippet", mine=True).execute().get("items") or []
+        if items:
+            save_credentials(account_id, "youtube_meta", {"name": items[0]["snippet"].get("title", ""),
+                                                          "channel_id": items[0].get("id", "")})
+    except Exception as e:  # noqa: BLE001
+        logger.info("Could not read the YouTube channel name: %s", e)
+
+
+YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"]
 
 
 def _youtube_service(account_id: str):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
-    scopes = ["https://www.googleapis.com/auth/youtube.upload"]
     token_file = os.path.join(TOKENS_DIR, f"yt_token_{account_id}.json")
     if not os.path.isfile(token_file):
         raise PermissionError("YouTube is not connected for this account.")
-    creds = Credentials.from_authorized_user_file(token_file, scopes)
+    creds = Credentials.from_authorized_user_file(token_file)   # keeps the scopes it was granted
     if not creds.valid:
         if creds.expired and creds.refresh_token:
             creds.refresh(Request())
@@ -468,9 +539,14 @@ def upload_to_youtube(account_id: str, video_path: str, title: str, description:
     while response is None:
         _, response = request.next_chunk()
     vid = response.get("id")
+    got = (response.get("status") or {})
+    # Google locks uploads from projects it has not audited to private (and drops publishAt).
+    if (not schedule_iso and got.get("privacyStatus") == "private") or (schedule_iso and not got.get("publishAt")):
+        return {"status": UPLOADED_PRIVATE, "url": f"https://youtu.be/{vid}", "external_id": vid,
+                "note": "YouTube kept it PRIVATE: your Google project has not been audited by Google yet. "
+                        "Open YouTube Studio to make it public or schedule it, and apply for the API audit."}
     return {"status": UPLOADED_SCHEDULED if schedule_iso else PUBLISHED, "url": f"https://youtu.be/{vid}", "external_id": vid,
-            "note": ("Goes public at the set time (YouTube holds it). If it stays private, your Google project is not "
-                     "audited yet - use Plan mode for YouTube." if schedule_iso else "Published.")}
+            "note": "Goes public at the set time (YouTube holds it)." if schedule_iso else "Published."}
 
 
 def _graph_error(data: Dict[str, Any]) -> Optional[str]:
@@ -543,41 +619,176 @@ def upload_to_instagram_reel(account_id: str, video_path: str, caption: str) -> 
     return {"status": PUBLISHED, "external_id": pub["id"], "note": "Published."}
 
 
+TT_API = "https://open.tiktokapis.com/v2"
+TT_MIN_CHUNK, TT_MAX_CHUNK = 5 * 1024 * 1024, 64 * 1024 * 1024
+
+
+def _tiktok_chunks(size: int) -> Tuple[int, int]:
+    """(chunk_size, total_chunks) by TikTok's rules: one chunk if under 64 MB, else 10 MB chunks,
+    the last chunk taking the remainder (it may be bigger than the others, up to 128 MB)."""
+    if size <= TT_MAX_CHUNK:
+        return size, 1
+    chunk = 10 * 1024 * 1024
+    return chunk, size // chunk
+
+
+def _tiktok_headers(token: str) -> Dict[str, str]:
+    return {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"}
+
+
 def upload_to_tiktok(account_id: str, video_path: str, title: str) -> Dict[str, Any]:
-    """TikTok's API has no schedule field, and apps that TikTok has not audited can only post PRIVATE."""
+    """Post through TikTok's Content Posting API.
+
+    Two ways, set per account (tiktok_mode):
+      * "direct": posted on the profile. Until TikTok audits your app it is PRIVATE (SELF_ONLY),
+        only 5 accounts per day can post through the app, and those accounts must be private.
+      * "drafts": sent to the TikTok app's inbox; you open TikTok, finish and post it yourself.
+    """
     import requests
+    from .social_auth import refresh_tiktok, tiktok_audited
+    refresh_tiktok(account_id)
     c = load_credentials(account_id, "tiktok")
     token = c.get("access_token")
     if not token:
-        raise PermissionError("TikTok token not saved for this account.")
+        raise PermissionError("TikTok is not connected for this account.")
+    acc = get_account(account_id) or {}
+    mode = acc.get("tiktok_mode", "direct")
     size = os.path.getsize(video_path)
-    body = {"post_info": {"title": title[:150], "privacy_level": "SELF_ONLY"},
-            "source_info": {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": size, "total_chunk_count": 1}}
-    init = requests.post("https://open.tiktokapis.com/v2/post/publish/video/init/",
-                         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=UTF-8"},
-                         json=body, timeout=30).json()
+    chunk, total = _tiktok_chunks(size)
+    source = {"source": "FILE_UPLOAD", "video_size": size, "chunk_size": chunk, "total_chunk_count": total}
+
+    if mode == "drafts":
+        url = f"{TT_API}/post/publish/inbox/video/init/"
+        body: Dict[str, Any] = {"source_info": source}
+    else:
+        # TikTok requires asking which privacy options this creator has before posting
+        ci = requests.post(f"{TT_API}/post/publish/creator_info/query/", headers=_tiktok_headers(token), json={}, timeout=30).json()
+        cdata = ci.get("data") or {}
+        if (ci.get("error") or {}).get("code") not in (None, "ok"):
+            raise RuntimeError(str((ci.get("error") or {}).get("message") or ci)[:300])
+        options = cdata.get("privacy_level_options") or ["SELF_ONLY"]
+        privacy = "PUBLIC_TO_EVERYONE" if (tiktok_audited() and "PUBLIC_TO_EVERYONE" in options) else "SELF_ONLY"
+        if privacy not in options:
+            privacy = options[0]
+        url = f"{TT_API}/post/publish/video/init/"
+        body = {"post_info": {"title": title[:2200], "privacy_level": privacy,
+                              "disable_comment": False, "disable_duet": False, "disable_stitch": False},
+                "source_info": source}
+    init = requests.post(url, headers=_tiktok_headers(token), json=body, timeout=30).json()
     err = init.get("error") or {}
     data = init.get("data") or {}
     if err.get("code") not in (None, "ok") or not data.get("upload_url"):
+        code = err.get("code", "")
+        if code == "unaudited_client_can_only_post_to_private_accounts":
+            raise RuntimeError("TikTok: your app is not audited yet, so this TikTok account must be set to Private "
+                               "in the TikTok app before posting (or use 'Send to TikTok drafts').")
+        if code == "spam_risk_too_many_posts":
+            raise RuntimeError("TikTok says this account has posted too much today. Try tomorrow.")
         raise RuntimeError(str(err.get("message") or init)[:300])
+
     with open(video_path, "rb") as f:
-        r = requests.put(data["upload_url"], headers={"Content-Range": f"bytes 0-{size - 1}/{size}", "Content-Type": "video/mp4"},
-                         data=f, timeout=600)
-    if r.status_code >= 300:
-        raise RuntimeError(f"TikTok upload failed ({r.status_code}).")
-    return {"status": UPLOADED_PRIVATE, "external_id": data.get("publish_id"),
-            "note": "Uploaded as PRIVATE. Open TikTok and make it public / schedule it in TikTok Studio."}
+        for i in range(total):
+            start = i * chunk
+            end = size - 1 if i == total - 1 else start + chunk - 1
+            f.seek(start)
+            part = f.read(end - start + 1)
+            r = requests.put(data["upload_url"], data=part, timeout=600,
+                             headers={"Content-Range": f"bytes {start}-{end}/{size}", "Content-Length": str(len(part)),
+                                      "Content-Type": "video/mp4"})
+            if r.status_code >= 300:
+                raise RuntimeError(f"TikTok upload failed at part {i + 1}/{total} (HTTP {r.status_code}).")
+
+    publish_id = data.get("publish_id")
+    final = ""
+    for _ in range(40):   # TikTok processes the video; ask how it went (up to ~3 min)
+        time.sleep(5)
+        st = requests.post(f"{TT_API}/post/publish/status/fetch/", headers=_tiktok_headers(token),
+                           json={"publish_id": publish_id}, timeout=30).json()
+        final = ((st.get("data") or {}).get("status")) or ""
+        if final in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX", "FAILED"):
+            if final == "FAILED":
+                raise RuntimeError("TikTok could not process the video: " + str((st.get("data") or {}).get("fail_reason") or ""))
+            break
+    if mode == "drafts":
+        return {"status": UPLOADED_PRIVATE, "external_id": publish_id,
+                "note": "In your TikTok inbox. Open the TikTok app, finish the post and publish it."}
+    if body["post_info"]["privacy_level"] != "PUBLIC_TO_EVERYONE":
+        return {"status": UPLOADED_PRIVATE, "external_id": publish_id,
+                "note": "Posted as PRIVATE: TikTok only allows public posts once your app passes its audit. "
+                        "Make it public in the TikTok app."}
+    if final != "PUBLISH_COMPLETE":
+        return {"status": UPLOADED_SCHEDULED, "external_id": publish_id,
+                "note": "Uploaded. TikTok is still processing it; it will appear on the profile soon."}
+    return {"status": PUBLISHED, "external_id": publish_id, "note": "Published."}
 
 
 # ---------------------------------------------------------------------------
 # adding a post to the plan
 # ---------------------------------------------------------------------------
 
+# Official per-account publishing limits through the APIs (rolling 24 h). Studio never plans past them.
+PLATFORM_DAILY_CAP = {"instagram": 50, "facebook": 30, "tiktok": 15, "youtube": 100}
+YOUTUBE_PROJECT_DAILY = 100       # uploads per day for one Google project, across ALL accounts
+TIKTOK_UNAUDITED_USERS = 5        # accounts per 24 h that an unaudited TikTok app may post for
+
+
+def _same_day(e: Dict[str, Any], day: str) -> bool:
+    try:
+        return _local_day(e.get("scheduled_time") or "") == day
+    except ValueError:
+        return False
+
+
+def _overlap_share(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+    inter = max(0.0, min(a[1], b[1]) - max(a[0], b[0]))
+    shorter = max(0.1, min(a[1] - a[0], b[1] - b[0]))
+    return inter / shorter
+
+
+def find_duplicate_moment(source: Optional[Dict[str, Any]], platforms: List[str],
+                          queue: Optional[List[Dict[str, Any]]] = None) -> Optional[Tuple[Dict[str, Any], str]]:
+    """Another planned post (any account) showing the same moment of the same stream on one of these
+    platforms. Platforms show identical content only once, so the second copy just loses reach."""
+    if not source or not source.get("job") or source.get("start") is None or source.get("end") is None:
+        return None
+    me = (float(source["start"]), float(source["end"]))
+    for e in queue if queue is not None else load_schedule_queue():
+        src = e.get("source") or {}
+        if not _is_active(e) or src.get("job") != source["job"] or src.get("start") is None:
+            continue
+        if _overlap_share(me, (float(src["start"]), float(src["end"]))) < 0.5:
+            continue
+        for p in platforms:
+            slot = (e.get("platforms") or {}).get(p)
+            if slot and slot.get("status") != FAILED:
+                return e, p
+    return None
+
+
+def matching_accounts(streamer: str) -> List[str]:
+    """Accounts whose streamer list matches this clip's streamer (case-insensitive)."""
+    want = (streamer or "").strip().lower()
+    if not want:
+        return []
+    out = []
+    for aid, acc in load_accounts().items():
+        for s_ in acc.get("streamers") or []:
+            s_ = s_.strip().lower()
+            if s_ and (s_ == want or s_ in want or want in s_):
+                out.append(aid)
+                break
+    return out
+
+
 def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[str] = None,
                              description: Optional[str] = None, tags: Optional[List[str]] = None,
                              target_time_iso: Optional[str] = None, mode: str = "plan",
-                             meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Add one clip to an account's plan. In "auto" mode the API work then runs in the background."""
+                             meta: Optional[Dict[str, Any]] = None,
+                             source: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Add one clip to an account's plan. In "auto" mode the API work then runs in the background.
+
+    Rules: a clip goes to one account; the same moment is never planned twice on one platform
+    (even from two renders/accounts); daily limits per account and per platform are respected."""
     acc = get_account(account_id)
     if not acc:
         raise ValueError(f"Account '{account_id}' not found.")
@@ -598,6 +809,13 @@ def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[st
         if prev == account_id:
             raise ValueError("This clip is already in this account's plan.")
 
+        queue_now = load_schedule_queue()
+        dup = find_duplicate_moment(source, enabled, queue_now)
+        if dup:
+            other, plat = dup
+            raise ValueError(f"This moment is already planned for '{other.get('account_name')}' on {plat.title()}. "
+                             "Posting the same moment twice on one platform only splits its reach.")
+
         if not target_time_iso:
             d, t = calculate_next_slot(account_id)
             target_time_iso = f"{d}T{t}:00"
@@ -606,6 +824,12 @@ def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[st
         cap = int(acc.get("max_clips_per_day", 4))
         if get_daily_scheduled_count(account_id, day) >= cap:
             raise ValueError(f"'{acc.get('name')}' already has {cap} clips on {day}. Pick another day.")
+        for p in enabled:
+            used = sum(1 for e in queue_now if e.get("account_id") == account_id and _is_active(e) and _same_day(e, day)
+                       and ((e.get("platforms") or {}).get(p) or {}).get("status") not in (None, FAILED))
+            if used >= PLATFORM_DAILY_CAP[p]:
+                raise ValueError(f"{p.title()} allows {PLATFORM_DAILY_CAP[p]} posts a day per account through its API; "
+                                 f"'{acc.get('name')}' is full on {day}.")
 
         title = (title or "").strip() or os.path.splitext(os.path.basename(clip_path))[0]
         caps = build_captions(title, meta)
@@ -613,11 +837,32 @@ def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[st
             for p in caps.values():
                 p["text"] = description
         conn = connection_state(account_id)
+        auto_blocked: Dict[str, str] = {}
+        if mode == "auto" and conn.get("youtube") and "youtube" in enabled:
+            yt_today = sum(1 for e in queue_now if e.get("mode") == "auto" and _is_active(e) and _same_day(e, day)
+                           and ((e.get("platforms") or {}).get("youtube") or {}).get("status") not in (None, PLANNED, POSTED, FAILED))
+            if yt_today >= YOUTUBE_PROJECT_DAILY:
+                auto_blocked["youtube"] = (f"Your Google project's {YOUTUBE_PROJECT_DAILY} uploads for {day} are used up "
+                                           "(shared by all accounts). Post this one by hand or pick another day.")
+        if mode == "auto" and conn.get("tiktok") and "tiktok" in enabled and acc.get("tiktok_mode", "direct") == "direct":
+            from .social_auth import tiktok_audited
+            if not tiktok_audited():
+                users = {e.get("account_id") for e in queue_now if e.get("mode") == "auto" and _is_active(e)
+                         and _same_day(e, day) and ((e.get("platforms") or {}).get("tiktok") or {}).get("status")
+                         not in (None, PLANNED, POSTED, FAILED)}
+                users.discard(account_id)
+                if len(users) >= TIKTOK_UNAUDITED_USERS:
+                    auto_blocked["tiktok"] = (f"Until TikTok audits your app, only {TIKTOK_UNAUDITED_USERS} accounts a day can "
+                                              "post through it, and that is used up. Post by hand, or set this account to "
+                                              "'Send to TikTok drafts'.")
         plats: Dict[str, Dict[str, Any]] = {}
         for p in enabled:
             slot = dict(caps[p])
             slot["link"] = PLATFORM_LINKS[p]
-            if mode == "auto" and conn.get(p):
+            if p in auto_blocked:
+                slot["status"] = PLANNED
+                slot["note"] = auto_blocked[p]
+            elif mode == "auto" and conn.get(p):
                 slot["status"] = UPLOADING if p in ("youtube", "facebook", "tiktok") else HELD
                 slot["note"] = ("Uploading..." if slot["status"] == UPLOADING else
                                 "Studio publishes this at the set time (Instagram cannot schedule). Keep Studio running.")
@@ -635,6 +880,7 @@ def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[st
             "tags": tags or [],
             "scheduled_time": when.isoformat(timespec="seconds"),
             "mode": mode,
+            "source": {k: (source or {}).get(k) for k in ("job", "start", "end", "streamer")} if source else None,
             "platforms": plats,
             "created_at": _now().isoformat(timespec="seconds"),
         }
@@ -646,6 +892,39 @@ def schedule_clip_to_account(account_id: str, clip_path: str, title: Optional[st
         threading.Thread(target=_run_uploads, args=(entry["id"],), daemon=True, name=f"upload-{entry['id']}").start()
     entry["status"] = entry_status(entry)
     return entry
+
+
+def auto_plan(library: List[Dict[str, Any]], mode: str = "auto", only_kept: bool = True,
+              limit: int = 200) -> Dict[str, Any]:
+    """Plan every unplanned clip onto the account(s) made for its streamer.
+
+    Each clip goes to the matching account that has the fewest posts coming up, at its next free
+    time. Clips with no matching account, or that would break a rule, are listed as skipped."""
+    planned, skipped = [], []
+    for c in library[:limit]:
+        if c.get("used") or (only_kept and not c.get("kept")):
+            continue
+        streamer = c.get("streamer") or ""
+        accs = matching_accounts(streamer)
+        if not accs:
+            skipped.append({"clip": c.get("name"), "why": f"No account is set for streamer '{streamer or '?'}'."})
+            continue
+        upcoming = {a: sum(1 for e in load_schedule_queue() if e.get("account_id") == a and _is_active(e)) for a in accs}
+        last_err = ""
+        for aid in sorted(accs, key=lambda a: upcoming[a]):
+            try:
+                acc = get_account(aid) or {}
+                use_mode = mode if any(connection_state(aid).values()) else "plan"
+                e = schedule_clip_to_account(aid, c["full_path"], title=c.get("title") or None, mode=use_mode,
+                                             meta=c.get("meta"), source=c.get("source"))
+                planned.append({"clip": c.get("name"), "account": acc.get("name"), "time": e["scheduled_time"]})
+                last_err = ""
+                break
+            except (ValueError, FileNotFoundError) as ex:
+                last_err = str(ex)
+        if last_err:
+            skipped.append({"clip": c.get("name"), "why": last_err})
+    return {"planned": planned, "skipped": skipped}
 
 
 def _set_platform(post_id: str, platform: str, **fields: Any) -> None:
@@ -711,11 +990,19 @@ def publish_due_posts() -> int:
 
 def start_due_loop(interval: int = 60) -> threading.Thread:
     def loop():
+        n = 0
         while True:
             try:
                 publish_due_posts()
             except Exception as ex:  # noqa: BLE001
                 logger.warning("due-loop error: %s", ex)
+            if n % 15 == 0:   # every ~15 min: renew TikTok logins that are about to run out
+                try:
+                    from .social_auth import refresh_all
+                    refresh_all([a for a in load_accounts() if load_credentials(a, "tiktok").get("refresh_token")])
+                except Exception as ex:  # noqa: BLE001
+                    logger.warning("token refresh loop error: %s", ex)
+            n += 1
             time.sleep(interval)
     t = threading.Thread(target=loop, daemon=True, name="publish-due-loop")
     t.start()

@@ -923,3 +923,12 @@ input.time-inp{border-radius:var(--pill)}
 
 /* narrow windows */
 @media (max-width:980px){ .side{width:64px} .brand b{display:none} main{padding:20px 18px 60px} .composer-page{margin-top:3vh} }
+
+/* ---- Publish: upload apps + connections ---- */
+.upload-apps>summary{cursor:pointer;list-style:none;display:flex;gap:10px;align-items:center}
+.upload-apps>summary::-webkit-details-marker{display:none}
+.app-row{display:flex;flex-direction:column;gap:8px;padding:14px 0;border-top:1px solid var(--line)}
+.app-h{display:flex;gap:8px;align-items:center}
+.conns{display:flex;flex-direction:column;margin-top:12px;border-top:1px solid var(--line)}
+.conn-row{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.conn-name{width:92px;font-weight:600;font-size:13.5px}

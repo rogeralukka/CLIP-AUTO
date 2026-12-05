@@ -3399,7 +3399,7 @@ function updateClipsLive() {
 // Optional "Auto-upload" per platform lives under Advanced.
 const PLATS = [["youtube", "YouTube Shorts", "▶"], ["tiktok", "TikTok", "♪"], ["instagram", "Instagram Reels", "◎"], ["facebook", "Facebook Reels", "f"]];
 const SITE = { youtube: "YouTube", tiktok: "TikTok Studio", instagram: "Meta Business Suite", facebook: "Meta Business Suite" };
-const PUB = { acct: null, picks: new Set(), when: "auto", day: "", mode: "plan", edit: false, adding: false, open: null, sig: "", lib: [], info: {}, slotsDraft: null };
+const PUB = { acct: null, picks: new Set(), when: "auto", day: "", mode: "auto", edit: false, adding: false, open: null, sig: "", lib: [], info: {}, slotsDraft: null };
 const PSTATUS = { PLANNED: ["To post", "warn"], POSTED: ["Posted ✓", "ok"], UPLOADING: ["Uploading…", "ac"], HELD: ["Waiting for its time", "blue"],
   UPLOADED_SCHEDULED: ["Scheduled on the site ✓", "ok"], UPLOADED_PRIVATE: ["Uploaded private – publish it", "warn"], PUBLISHED: ["Live ✓", "ok"], FAILED: ["Failed", "bad"] };
 const ESTATUS = { "TO POST": "warn", DONE: "ok", SCHEDULED: "ok", PARTIAL: "warn", FAILED: "bad", UPLOADING: "ac", PRIVATE: "warn" };
@@ -3448,9 +3448,15 @@ async function renderSchedule(force = true) {
   const editing = PUB.adding ? { id: "", name: "", max_clips_per_day: 4, schedule_slots: ["11:00", "15:00", "19:00", "22:00"], platforms: {}, connected: {} } : acc;
   const bSched = $("#b-schedule"); if (bSched) bSched.textContent = queue.filter(p => ["TO POST", "PARTIAL"].includes(p.status)).length || "";
 
+  const appsReady = !!(info.has_client_secret || ((info.apps || {}).tiktok || {}).ready || ((info.apps || {}).meta || {}).ready);
   main.innerHTML = `
   <div class="head"><div><h1>Publish</h1>
-    <p>Pick an account → pick clips → set the time. Studio keeps the plan and the captions. You post from each site's own scheduler, so your laptop can be off after that.</p></div></div>
+    <p>Connect each account once, tell it which streamers it posts, and Studio uploads to YouTube, TikTok, Instagram and Facebook on a schedule.</p></div>
+    ${accounts.length ? `<div class="row" style="gap:8px"><button class="btn pri" id="auto-plan" title="Plan every kept clip that isn't planned yet onto the account made for its streamer">Auto-plan kept clips</button></div>` : ""}
+  </div>
+
+  ${uploadAppsCard(info, !appsReady)}
+  <div id="autoplan-result"></div>
 
   <div class="row" style="margin-bottom:14px">
     ${accounts.map(a => `<button class="acc-chip ${a.id === PUB.acct && !PUB.adding ? "on" : ""}" data-acc="${esc(a.id)}"><b>${esc(a.name)}</b>
@@ -3465,10 +3471,11 @@ async function renderSchedule(force = true) {
 
   ${acc && !PUB.adding ? `
   <div class="card" style="margin-bottom:16px">
-    <div class="row" style="justify-content:space-between"><div class="row">
+    <div class="row" style="justify-content:space-between;align-items:flex-start"><div class="col" style="gap:4px">
       <b style="font-size:16px">${esc(acc.name)}</b>
-      ${PLATS.filter(([k]) => (acc.platforms[k] || {}).enabled).map(([k, l, ic]) => `<span class="plat-pill active">${ic} ${esc((acc.platforms[k] || {}).handle || l)}</span>`).join("") || '<span class="small" style="color:var(--warn)">No platform switched on – press Edit</span>'}</div>
+      <span class="small muted">${(acc.streamers || []).length ? "Posts clips of " + acc.streamers.map(esc).join(", ") : "No streamers set: Auto-plan skips this account. Press Edit to add some."}</span></div>
       <button class="btn sm" id="acc-edit">${PUB.edit ? "Close" : "Edit"}</button></div>
+    ${connectionsHtml(acc, info)}
   </div>
 
   <div class="card" style="margin-bottom:16px">
@@ -3483,7 +3490,7 @@ async function renderSchedule(force = true) {
       <div class="seg" id="when"><button data-w="auto" class="${PUB.when === "auto" ? "on" : ""}">Next free times</button><button data-w="day" class="${PUB.when === "day" ? "on" : ""}">Pick a day</button></div>
       ${PUB.when === "day" ? `<input type="date" id="pday" value="${esc(PUB.day || dayKey(new Date()))}" style="width:auto">` : ""}
       <span class="small muted">${PUB.when === "auto" ? `Fills ${esc(acc.name)}'s daily times${acc.next_slot ? " – next is " + dayLabel(dayKey(new Date(acc.next_slot))) + " " + timeLabel(acc.next_slot) : ""}.` : `Uses the free daily times on that day (max ${acc.max_clips_per_day}).`}</span></div>
-    ${anyConnected(acc) ? `<div class="row" style="margin-top:10px"><span class="lbl">How</span><div class="seg" id="mode"><button data-m="plan" class="${PUB.mode === "plan" ? "on" : ""}">I post it (simple)</button><button data-m="auto" class="${PUB.mode === "auto" ? "on" : ""}">Auto-upload (connected platforms)</button></div></div>` : ""}
+    ${anyConnected(acc) ? `<div class="row" style="margin-top:10px"><span class="lbl">How</span><div class="seg" id="mode"><button data-m="auto" class="${PUB.mode === "auto" ? "on" : ""}">Upload for me</button><button data-m="plan" class="${PUB.mode === "plan" ? "on" : ""}">I'll post it myself</button></div></div>` : ""}
     <div class="row" style="margin-top:14px"><button class="btn pri big" id="do-add" ${PUB.picks.size ? "" : "disabled"}>Add ${PUB.picks.size || ""} clip${PUB.picks.size === 1 ? "" : "s"} to the plan</button>
       ${PUB.picks.size ? `<button class="btn ghost" id="clear-picks">Clear picks</button>` : ""}</div>
   </div>` : ""}
@@ -3501,7 +3508,7 @@ function libTiles(lib) {
   return sorted.map(c => `<label class="lib-tile ${c.used ? "used" : ""} ${PUB.picks.has(c.path) ? "on" : ""}" title="${esc(c.name)}">
       <video src="${media(c.path)}#t=0.001" poster="${poster(c.path)}" preload="metadata" muted playsinline></video>
       <input type="checkbox" data-pick="${esc(c.path)}" ${c.used ? "disabled" : ""} ${PUB.picks.has(c.path) ? "checked" : ""}>
-      <span class="lt">${c.used ? "Already planned" : esc(c.title || c.name)}</span>${c.kept ? '<span class="chip ok lk">kept</span>' : ""}</label>`).join("");
+      <span class="lt">${c.used ? "Already planned" : esc(c.title || c.name)}${c.streamer && !c.used ? `<br><span class="muted">${esc(c.streamer)}</span>` : ""}</span>${c.kept ? '<span class="chip ok lk">kept</span>' : ""}</label>`).join("");
 }
 
 function accountForm(a) {
@@ -3513,6 +3520,11 @@ function accountForm(a) {
       <div class="col"><span class="lbl">Account name</span><input type="text" id="a-name" value="${esc(a.name)}" placeholder="e.g. Kai clips"></div>
       <div class="col"><span class="lbl">Max clips per day</span><input type="number" id="a-max" min="1" max="10" value="${a.max_clips_per_day || 4}"></div>
       <div class="col" style="grid-column:1/-1"><span class="lbl">Daily posting times (24h, comma separated)</span><input type="text" id="a-slots" value="${esc(slots)}" placeholder="11:00, 15:00, 19:00, 22:00"></div>
+      <div class="col" style="grid-column:1/-1"><span class="lbl">Streamers this account posts (comma separated)</span><input type="text" id="a-streamers" value="${esc((a.streamers || []).join(", "))}" placeholder="IShowSpeed, speed">
+        <span class="small muted">Auto-plan sends a clip here when its streamer matches one of these names (the channel name from the link or the campaign).</span></div>
+      <div class="col" style="grid-column:1/-1"><span class="lbl">TikTok uploads</span>
+        <div class="seg" id="a-ttmode"><button data-v="direct" class="${(a.tiktok_mode || "direct") === "direct" ? "on" : ""}">Post to the profile</button><button data-v="drafts" class="${a.tiktok_mode === "drafts" ? "on" : ""}">Send to TikTok drafts</button></div>
+        <span class="small muted">Until TikTok approves your app, direct posts come out private. Drafts land in the TikTok app's inbox and you tap Post there.</span></div>
     </div>
     <div class="lbl" style="margin:14px 0 6px">Login: this account's own Chrome profile</div>
     <div class="row"><select id="a-prof" style="flex:1;min-width:220px"><option value="">Normal browser (whatever is logged in)</option>${(PUB.profiles || []).map(p => `<option value="${esc(p.dir)}" ${a.chrome_profile === p.dir ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
@@ -3521,32 +3533,64 @@ function accountForm(a) {
     <div class="lbl" style="margin:14px 0 6px">Platforms this account posts to</div>
     <div class="col" style="gap:8px">${PLATS.map(([k, l, ic]) => `<div class="row"><label class="row" style="width:190px;cursor:pointer"><input type="checkbox" data-pl="${k}" ${(pl[k] || {}).enabled ? "checked" : ""}> ${ic} ${l}</label>
       <input type="text" data-hd="${k}" value="${esc((pl[k] || {}).handle || "")}" placeholder="your @handle / channel name (just a label)" style="flex:1;min-width:200px"></div>`).join("")}</div>
-    ${PUB.adding ? "" : advancedBox(a)}
     <div class="row" style="margin-top:16px"><button class="btn pri" id="a-save">Save account</button><button class="btn" id="a-cancel">Cancel</button>
       ${!PUB.adding ? `<span style="flex:1"></span><button class="btn danger" id="a-del">Delete account</button>` : ""}</div>
   </div>`;
 }
 
-function advancedBox(a) {
-  const c = a.connected || {}, has = PUB.info.has_client_secret;
-  const state = k => c[k] ? `<span class="chip ok">connected</span> <button class="btn sm ghost" data-disc="${k}">Disconnect</button>` : `<span class="chip">not connected</span>`;
-  return `<details class="adv"><summary>Advanced: auto-upload (optional – needs logins; the simple way needs none)</summary>
-    <p class="small muted" style="margin:8px 0">Without this, Studio just keeps your plan and you post from each site's scheduler – nothing to log into here. Only connect a platform if you want Studio to upload for you.</p>
-    <div class="adv-row"><b>▶ YouTube</b> ${state("youtube")}
-      <p class="small muted">Uploads and YouTube holds it until the time. A brand-new Google project gets its uploads locked to <b>private</b> until Google audits it – try one clip first.</p>
-      ${c.youtube ? "" : has ? `<button class="btn sm pri" id="yt-connect">Sign in with Google</button> <span class="small muted">a Google page opens; choose the channel</span>`
-        : `<div class="small">1) In Google Cloud Console create an OAuth client of type <b>Desktop app</b> and enable "YouTube Data API v3". 2) Download its JSON and choose it here:</div>
-           <input type="file" id="yt-secret" accept=".json" class="small">`}</div>
-    <div class="adv-row"><b>f Facebook Reels</b> ${state("facebook")}
-      <p class="small muted">Facebook holds it until the time. Needs your Page ID and a Page access token (Meta developer app).</p>
-      ${c.facebook ? "" : `<div class="row"><input type="text" id="fb-id" placeholder="Page ID" style="width:160px"><input type="password" id="fb-tok" placeholder="Page access token" style="flex:1;min-width:180px"><button class="btn sm pri" data-cred="facebook">Save</button></div>`}</div>
-    <div class="adv-row"><b>◎ Instagram Reels</b> ${state("instagram")}
-      <p class="small muted">Instagram's API cannot schedule. Studio publishes it at the time <b>while Studio is running</b>. Professional (Business/Creator) account only.</p>
-      ${c.instagram ? "" : `<div class="row"><input type="text" id="ig-id" placeholder="Instagram user ID" style="width:160px"><input type="password" id="ig-tok" placeholder="Access token" style="flex:1;min-width:180px"><button class="btn sm pri" data-cred="instagram">Save</button></div>`}</div>
-    <div class="adv-row"><b>♪ TikTok</b> ${state("tiktok")}
-      <p class="small muted">TikTok's API cannot schedule, and until TikTok approves your app it can only upload <b>private</b> – you then publish it in TikTok. The simple way (TikTok Studio's own scheduler) is usually better.</p>
-      ${c.tiktok ? "" : `<div class="row"><input type="password" id="tt-tok" placeholder="Access token" style="flex:1;min-width:180px"><button class="btn sm pri" data-cred="tiktok">Save</button></div>`}</div>
+// One-time developer apps. Each platform only lets apps post that the user registered themselves.
+function uploadAppsCard(info, open) {
+  const apps = info.apps || {}, tt = apps.tiktok || {}, me = apps.meta || {}, rd = info.redirects || {};
+  const ok = v => v ? `<span class="chip ok">Ready</span>` : `<span class="chip">Not set up</span>`;
+  return `<details class="card upload-apps" ${open ? "open" : ""} style="margin-bottom:16px">
+    <summary><b>Upload apps</b> <span class="small muted">one-time setup: ${[info.has_client_secret, tt.ready, me.ready].filter(Boolean).length}/3 ready</span></summary>
+    <p class="small muted" style="margin:10px 0 14px">Each platform only allows uploads from a developer app that you register yourself (free). Make one per platform, once, then every account just presses Connect.</p>
+    <div class="app-row">
+      <div class="app-h"><b>YouTube</b> ${ok(info.has_client_secret)}</div>
+      <div class="small muted">Google Cloud Console → new project → enable <b>YouTube Data API v3</b> → OAuth consent screen → Credentials → OAuth client ID, type <b>Desktop app</b> → download the JSON.
+        Uploads stay <b>private</b> until Google audits the project (YouTube API Services audit form).</div>
+      ${info.has_client_secret ? "" : `<input type="file" id="yt-secret" accept=".json" class="small">`}
+    </div>
+    <div class="app-row">
+      <div class="app-h"><b>TikTok</b> ${ok(tt.ready)} ${tt.audited ? '<span class="chip ok">Audited</span>' : ""}</div>
+      <div class="small muted">developers.tiktok.com → Manage apps → new app → add <b>Login Kit</b> and <b>Content Posting API</b> (turn on Direct Post) → scopes user.info.basic, video.upload, video.publish → add this redirect URI:</div>
+      <div class="row"><input type="text" readonly value="${esc(rd.tiktok || "")}" style="flex:1"><button class="btn sm" data-copyval="${esc(rd.tiktok || "")}">Copy</button></div>
+      <div class="row"><input type="text" id="tt-ck" placeholder="Client key" value="${esc(tt.client_key || "")}" style="flex:1;min-width:160px"><input type="password" id="tt-cs" placeholder="${tt.ready ? "Client secret (saved)" : "Client secret"}" style="flex:1;min-width:160px"><button class="btn sm pri" id="tt-save">Save</button></div>
+      <label class="row small" style="margin:0"><span class="switch"><input type="checkbox" id="tt-aud" ${tt.audited ? "checked" : ""}><span></span></span>TikTok approved my app (posts can be public)</label>
+      <div class="small muted">Until it's approved: posts are private, only 5 accounts a day can post through the app, and those accounts must be set to private.</div>
+    </div>
+    <div class="app-row">
+      <div class="app-h"><b>Instagram + Facebook</b> ${ok(me.ready)}</div>
+      <div class="small muted">developers.facebook.com → My apps → create a Business app → add <b>Facebook Login for Business</b> and <b>Instagram</b> → add this redirect URI. Each Instagram account must be a Creator or Business account linked to a Facebook Page. While the app is in development, add each account as a tester.</div>
+      <div class="row"><input type="text" readonly value="${esc(rd.meta || "")}" style="flex:1"><button class="btn sm" data-copyval="${esc(rd.meta || "")}">Copy</button></div>
+      <div class="row"><input type="text" id="me-id" placeholder="App ID" value="${esc(me.app_id || "")}" style="flex:1;min-width:160px"><input type="password" id="me-sec" placeholder="${me.ready ? "App secret (saved)" : "App secret"}" style="flex:1;min-width:160px"><button class="btn sm pri" id="me-save">Save</button></div>
+    </div>
   </details>`;
+}
+
+// Which real account each platform is connected to, with Connect / Disconnect
+function connectionsHtml(acc, info) {
+  const conn = acc.conn || {}, apps = info.apps || {};
+  const on = k => (acc.platforms[k] || {}).enabled;
+  const row = (k, label, btn) => {
+    const c = conn[k] || {};
+    return `<div class="conn-row">
+      <span class="conn-name">${label}</span>
+      ${c.connected ? `<span class="small">${esc(c.name || "Connected")}</span>` : `<span class="small muted">${on(k) ? "Not connected" : "Off for this account"}</span>`}
+      ${c.warn ? `<span class="small" style="color:var(--warn)">${esc(c.warn)}</span>` : ""}
+      <span style="flex:1"></span>
+      ${c.connected ? `<button class="btn sm ghost" data-disc="${k}">Disconnect</button>` : on(k) ? btn : ""}
+    </div>`;
+  };
+  const meta = (!(conn.instagram || {}).connected || !(conn.facebook || {}).connected) && (on("instagram") || on("facebook"))
+    ? `<button class="btn sm pri" data-connect="meta" ${apps.meta && apps.meta.ready ? "" : "disabled title='Set up the Meta app first (Upload apps)'"}>Connect Facebook + Instagram</button>` : "";
+  return `<div class="conns">
+    ${row("youtube", "YouTube", info.has_client_secret ? `<button class="btn sm pri" id="yt-connect">Connect YouTube</button>` : `<span class="small muted">Set up the YouTube app first</span>`)}
+    ${row("tiktok", "TikTok", `<button class="btn sm pri" data-connect="tiktok" ${apps.tiktok && apps.tiktok.ready ? "" : "disabled title='Set up the TikTok app first (Upload apps)'"}>Connect TikTok</button>`)}
+    ${row("instagram", "Instagram", meta)}
+    ${row("facebook", "Facebook", (conn.instagram || {}).connected ? meta : "")}
+    <div id="meta-pages"></div>
+  </div>`;
 }
 
 function planHtml(queue) {
@@ -3619,24 +3663,67 @@ function bindPublish(acc, editing) {
     const platforms = {}; PLATS.forEach(([k]) => platforms[k] = { enabled: $(`[data-pl="${k}"]`).checked, handle: $(`[data-hd="${k}"]`).value.trim() });
     if (!Object.values(platforms).some(p => p.enabled)) return toast("Switch on at least one platform", true);
     try {
+      const tt = $("#a-ttmode button.on");
       const r = await api("/api/social/accounts", { method: "POST", body: { id: PUB.adding ? null : editing.id, name, max_clips_per_day: +$("#a-max").value || 4,
-        schedule_slots: slots.map(s => s.replace(/^(\d):/, "0$1:")).sort(), platforms, chrome_profile: $("#a-prof").value } });
+        schedule_slots: slots.map(s => s.replace(/^(\d):/, "0$1:")).sort(), platforms, chrome_profile: $("#a-prof").value,
+        streamers: $("#a-streamers").value.split(",").map(x => x.trim()).filter(Boolean), tiktok_mode: tt ? tt.dataset.v : "direct" } });
       PUB.acct = r.id; PUB.adding = false; PUB.edit = false; toast("Account saved"); redo();
     } catch (e) { toast(errMsg(e), true); }
   };
   const lg = $("#a-login"); if (lg) lg.onclick = async () => { try { await api("/api/social/open", { method: "POST", body: { account_id: editing.id, login: true } }); toast("Chrome opened with that profile – log in on each tab (once)."); } catch (e) { toast(errMsg(e), true); } };
   const del = $("#a-del"); if (del) del.onclick = async () => { if (!confirm(`Delete "${editing.name}" and its saved logins? Its plan entries stay.`)) return; await api("/api/social/accounts/" + editing.id, { method: "DELETE" }); PUB.acct = null; PUB.edit = false; redo(); };
 
-  const ytc = $("#yt-connect"); if (ytc) ytc.onclick = async () => { try { await api(`/api/social/accounts/${editing.id}/connect/youtube`, { method: "POST" }); toast("Finish signing in on the Google page that opened, then come back."); setTimeout(redo, 20000); } catch (e) { toast(errMsg(e), true); } };
+  const ytc = $("#yt-connect"); if (ytc) ytc.onclick = async () => { try { await api(`/api/social/accounts/${acc.id}/connect/youtube`, { method: "POST" }); toast("Finish signing in on the Google page that opened, then come back."); setTimeout(redo, 20000); } catch (e) { toast(errMsg(e), true); } };
   const ys = $("#yt-secret"); if (ys) ys.onchange = async () => { const fd = new FormData(); fd.append("file", ys.files[0]);
     const r = await fetch("/api/social/client-secret", { method: "POST", body: fd }); if (!r.ok) return toast(errMsg(new Error(await r.text())), true); toast("Google client file saved"); redo(); };
-  $$("[data-cred]").forEach(b => b.onclick = async () => {
-    const k = b.dataset.cred, pre = { facebook: "fb", instagram: "ig", tiktok: "tt" }[k];
-    const body = { platform: k, access_token: $(`#${pre}-tok`).value.trim(), page_id: k === "facebook" ? $("#fb-id").value.trim() : undefined, ig_user_id: k === "instagram" ? $("#ig-id").value.trim() : undefined };
-    if (!body.access_token) return toast("Paste the token first", true);
-    try { await api(`/api/social/accounts/${editing.id}/credentials`, { method: "POST", body }); toast("Saved on this computer only"); redo(); } catch (e) { toast(errMsg(e), true); }
+  $$("[data-disc]").forEach(b => b.onclick = async () => {
+    if (!confirm("Disconnect this platform? Studio forgets the login; nothing is deleted on the platform.")) return;
+    await api(`/api/social/accounts/${acc.id}/connect/${b.dataset.disc}`, { method: "DELETE" }); redo();
   });
-  $$("[data-disc]").forEach(b => b.onclick = async () => { await api(`/api/social/accounts/${editing.id}/connect/${b.dataset.disc}`, { method: "DELETE" }); redo(); });
+  $$("[data-connect]").forEach(b => b.onclick = async () => {
+    try {
+      const r = await api(`/api/social/accounts/${acc.id}/connect/${b.dataset.connect}/start`);
+      window.open(r.url, "_blank");
+      toast("Sign in on the page that opened. Come back here when it says Connected.");
+      // look for the result for a few minutes
+      let n = 0; const t = setInterval(async () => {
+        n++;
+        const list = await api("/api/social/accounts").catch(() => []);
+        const a = list.find(x => x.id === acc.id);
+        const done = a && (b.dataset.connect === "tiktok" ? (a.conn.tiktok || {}).connected : ((a.conn.instagram || {}).connected || (a.conn.facebook || {}).connected));
+        if (done || n > 60) { clearInterval(t); redo(); }
+        if (!done && b.dataset.connect === "meta" && n % 3 === 0) {
+          const pages = await api(`/api/social/accounts/${acc.id}/meta-pages`).catch(() => []);
+          if (pages.length > 1) { clearInterval(t); showPagePicker(acc, pages); }
+        }
+      }, 3000);
+    } catch (e) { toast(errMsg(e), true); }
+  });
+  $$("[data-copyval]").forEach(b => b.onclick = async () => { await navigator.clipboard.writeText(b.dataset.copyval); toast("Copied"); });
+  const tts = $("#tt-save"); if (tts) tts.onclick = async () => {
+    try { await api("/api/social/apps/tiktok", { method: "POST", body: { client_key: $("#tt-ck").value, client_secret: $("#tt-cs").value } }); toast("TikTok app saved on this PC"); redo(); }
+    catch (e) { toast(errMsg(e), true); }
+  };
+  const tta = $("#tt-aud"); if (tta) tta.onchange = async () => { await api("/api/social/apps/tiktok", { method: "POST", body: { audited: tta.checked } }).catch(e => toast(errMsg(e), true)); redo(); };
+  const mes = $("#me-save"); if (mes) mes.onclick = async () => {
+    try { await api("/api/social/apps/meta", { method: "POST", body: { app_id: $("#me-id").value, app_secret: $("#me-sec").value } }); toast("Meta app saved on this PC"); redo(); }
+    catch (e) { toast(errMsg(e), true); }
+  };
+  $$("#a-ttmode button").forEach(b => b.onclick = () => { $$("#a-ttmode button").forEach(x => x.classList.toggle("on", x === b)); });
+  const ap = $("#auto-plan"); if (ap) ap.onclick = async () => {
+    ap.disabled = true; ap.textContent = "Planning…";
+    try {
+      const r = await api("/api/social/auto-plan", { method: "POST", body: { mode: "auto" } });
+      const box = $("#autoplan-result");
+      box.innerHTML = `<div class="card" style="margin-bottom:16px">
+        <b>${r.planned.length} clip${r.planned.length === 1 ? "" : "s"} planned</b>${r.skipped.length ? `, ${r.skipped.length} skipped` : ""}
+        ${!r.planned.length && !r.skipped.length ? `<div class="small muted" style="margin-top:6px">No kept clips are waiting. Press Keep on the clips you want posted (Clips page), then run this again.</div>` : ""}
+        ${r.skipped.length ? `<div class="col small muted" style="margin-top:8px;gap:2px">${r.skipped.slice(0, 12).map(x => `<span>${esc(x.clip)}: ${esc(x.why)}</span>`).join("")}</div>` : ""}
+      </div>`;
+      setTimeout(() => renderSchedule(true).then(() => { const b2 = $("#autoplan-result"); if (b2) b2.innerHTML = box.innerHTML; }), 50);
+    } catch (e) { toast(errMsg(e), true); }
+    ap.disabled = false; ap.textContent = "Auto-plan kept clips";
+  };
 
   const dz = $("#dz"); if (dz) {
     dz.onclick = () => $("#dz-in").click(); $("#dz-in").onchange = e => handleFiles(e.target.files);
@@ -3659,7 +3746,7 @@ function bindPublish(acc, editing) {
     }
     add.disabled = true; let ok = 0;
     for (const [i, c] of picks.entries()) {
-      const body = { account_id: acc.id, clip_path: c.path, title: c.title || undefined, mode: anyConnected(acc) ? PUB.mode : "plan", meta: c.meta };
+      const body = { account_id: acc.id, clip_path: c.path, title: c.title || undefined, mode: anyConnected(acc) ? PUB.mode : "plan", meta: c.meta, source: c.source || undefined };
       if (slots) body.scheduled_time = `${PUB.day}T${slots[i]}:00`;
       try { await api("/api/social/schedule", { method: "POST", body }); ok++; PUB.picks.delete(c.path); }
       catch (e) { toast(`${c.name}: ${errMsg(e)}`, true); break; }
@@ -3681,6 +3768,17 @@ function bindPublish(acc, editing) {
   $$("[data-reveal]").forEach(b => b.onclick = async () => { try { await api("/api/social/reveal", { method: "POST", body: { path: b.dataset.reveal } }); } catch (e) { toast(errMsg(e), true); } });
   $$("[data-act]").forEach(b => b.onclick = async () => { const [pid, k, a] = b.dataset.act.split(":"); try { await api(`/api/social/queue/${pid}/${k}/${a}`, { method: "POST" }); renderSchedule(true); } catch (e) { toast(errMsg(e), true); } });
   $$("[data-del]").forEach(b => b.onclick = async () => { if (!confirm("Remove this post from the plan? Anything already uploaded to a site stays there.")) return; await api("/api/social/queue/" + b.dataset.del, { method: "DELETE" }); renderSchedule(true); });
+}
+
+// More than one Facebook Page in the Meta login: ask which one this account uses
+function showPagePicker(acc, pages) {
+  const box = $("#meta-pages"); if (!box) return;
+  box.innerHTML = `<div class="row small" style="gap:8px;margin-top:8px"><span>Which Page does ${esc(acc.name)} post to?</span>
+    ${pages.map(p => `<button class="btn sm" data-page="${esc(p.page_id)}">${esc(p.page_name)}${p.ig_username ? " · @" + esc(p.ig_username) : " (no Instagram)"}</button>`).join("")}</div>`;
+  $$("[data-page]", box).forEach(b => b.onclick = async () => {
+    try { await api(`/api/social/accounts/${acc.id}/meta-page`, { method: "POST", body: { page_id: b.dataset.page } }); toast("Connected"); renderSchedule(true); }
+    catch (e) { toast(errMsg(e), true); }
+  });
 }
 
 /* ---------------- LIVE ---------------- */

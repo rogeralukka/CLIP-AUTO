@@ -19,7 +19,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -43,8 +43,10 @@ from clipper.social import (  # noqa: E402
     LOGIN_LINKS, PLATFORM_LINKS, PLATFORMS, list_chrome_profiles, open_in_profile, calculate_next_slot, connect_youtube, connection_state, delete_account,
     delete_schedule_entry, disconnect, get_account, get_daily_scheduled_count, has_client_secret, load_accounts,
     mark_platform, queue_view, retry_platform, save_client_secret, save_credentials, schedule_clip_to_account,
-    start_due_loop, upsert_account,
+    start_due_loop, upsert_account, connection_info, auto_plan, PLATFORM_DAILY_CAP, YOUTUBE_PROJECT_DAILY,
+    TIKTOK_UNAUDITED_USERS,
 )
+from clipper import social_auth  # noqa: E402
 
 app = FastAPI(title="CLIP AUTO Studio")
 MEDIA_DIRS = [os.path.join(ROOT, d) for d in ("clips", "exports", "downloads", "campaigns")]
@@ -1506,6 +1508,8 @@ class SocialAccountIn(BaseModel):
     schedule_slots: List[str] = ["11:00", "15:00", "19:00", "22:00"]
     chrome_profile: str = ""
     platforms: Dict[str, Any] = {}
+    streamers: Optional[List[str]] = None      # clips of these streamers are planned to this account
+    tiktok_mode: Optional[str] = None          # "direct" or "drafts"
 
 
 class OpenIn(BaseModel):
@@ -1522,6 +1526,24 @@ class SchedulePostIn(BaseModel):
     scheduled_time: Optional[str] = None
     mode: str = "plan"                       # "plan" (you post, using each site's own scheduler) or "auto" (API upload)
     meta: Optional[Dict[str, Any]] = None    # the clip's generated captions (youtube_title, reels_caption, ...)
+    source: Optional[Dict[str, Any]] = None  # {job, start, end, streamer}: stops the same moment going out twice
+
+
+class AppIn(BaseModel):
+    client_key: Optional[str] = None     # TikTok
+    client_secret: Optional[str] = None  # TikTok
+    audited: Optional[bool] = None       # TikTok approved the app (public posts)
+    app_id: Optional[str] = None         # Meta
+    app_secret: Optional[str] = None     # Meta
+
+
+class PageIn(BaseModel):
+    page_id: str
+
+
+class AutoPlanIn(BaseModel):
+    mode: str = "auto"
+    only_kept: bool = True
 
 
 class CredentialsIn(BaseModel):
@@ -1549,6 +1571,7 @@ def get_social_accounts():
         d, t = calculate_next_slot(aid)
         item["next_slot"] = f"{d}T{t}:00"
         item["connected"] = connection_state(aid)
+        item["conn"] = connection_info(aid)
         out.append(item)
     return out
 
@@ -1573,9 +1596,99 @@ def open_sites(body: OpenIn):
         raise HTTPException(400, str(e))
 
 
+def _studio_base(request: Request) -> str:
+    # the sign-in pages send the browser back here; must match what is registered in each developer app
+    return f"http://localhost:{request.url.port or 8765}"
+
+
 @app.get("/api/social/info")
-def social_info():
-    return {"links": PLATFORM_LINKS, "platforms": list(PLATFORMS), "has_client_secret": has_client_secret()}
+def social_info(request: Request):
+    base = _studio_base(request)
+    return {"links": PLATFORM_LINKS, "platforms": list(PLATFORMS), "has_client_secret": has_client_secret(),
+            "apps": social_auth.apps_public(),
+            "redirects": {"tiktok": social_auth.redirect_uri(base, "tiktok"), "meta": social_auth.redirect_uri(base, "meta")},
+            "limits": {"per_account_day": PLATFORM_DAILY_CAP, "youtube_project_day": YOUTUBE_PROJECT_DAILY,
+                       "tiktok_unaudited_accounts": TIKTOK_UNAUDITED_USERS}}
+
+
+@app.post("/api/social/apps/{platform}")
+def save_social_app(platform: str, body: AppIn):
+    data = (body.model_dump if hasattr(body, "model_dump") else body.dict)()
+    try:
+        social_auth.save_app(platform, data)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return social_auth.apps_public()
+
+
+@app.get("/api/social/accounts/{aid}/connect/{platform}/start")
+def start_connect(aid: str, platform: str, request: Request):
+    """Link to the platform's own sign-in page. The browser comes back to /api/social/oauth/... when done."""
+    if not get_account(aid):
+        raise HTTPException(404, "Account not found")
+    try:
+        if platform == "tiktok":
+            return {"url": social_auth.tiktok_login_url(aid, _studio_base(request))}
+        if platform in ("meta", "facebook", "instagram"):
+            return {"url": social_auth.meta_login_url(aid, _studio_base(request))}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    raise HTTPException(400, "Use the YouTube button for YouTube.")
+
+
+def _oauth_page(title: str, text: str, ok: bool) -> HTMLResponse:
+    color = "#4ADE80" if ok else "#F87171"
+    return HTMLResponse(f"""<!doctype html><meta charset="utf-8"><title>{title}</title>
+<body style="background:#212121;color:#ececec;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0">
+<div style="max-width:440px;text-align:center"><h2 style="color:{color};font-weight:600">{title}</h2>
+<p style="color:#a3a3a3">{text}</p><p style="color:#737373">You can close this tab and go back to Studio.</p></div>
+<script>setTimeout(()=>{{try{{window.close()}}catch(e){{}}}},2500)</script></body>""", status_code=200 if ok else 400)
+
+
+@app.get("/api/social/oauth/{platform}/callback")
+def oauth_callback(platform: str, code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    import html as _html
+    if error:
+        return _oauth_page("Not connected", _html.escape(error_description or error), False)
+    try:
+        if platform == "tiktok":
+            r = social_auth.finish_tiktok(state, code)
+            return _oauth_page("TikTok connected", _html.escape(r.get("name") or "Signed in."), True)
+        if platform == "meta":
+            r = social_auth.finish_meta(state, code)
+            pages = r.get("pages") or []
+            if not pages:
+                return _oauth_page("No Facebook Page found", "This login manages no Facebook Page. Instagram posting needs an "
+                                   "Instagram professional account linked to a Facebook Page.", False)
+            msg = ("Connected " + _html.escape(pages[0]["page_name"] or "") + (" and @" + _html.escape(pages[0]["ig_username"])
+                   if pages[0].get("ig_username") else " (no Instagram linked to this Page)")) if len(pages) == 1 \
+                else f"{len(pages)} Pages found. Pick which one this account uses in Studio."
+            return _oauth_page("Meta connected", msg, True)
+    except (ValueError, RuntimeError) as e:
+        return _oauth_page("Not connected", _html.escape(str(e)), False)
+    return _oauth_page("Not connected", "Unknown platform.", False)
+
+
+@app.get("/api/social/accounts/{aid}/meta-pages")
+def get_meta_pages(aid: str):
+    return social_auth.meta_login_pages(aid)
+
+
+@app.post("/api/social/accounts/{aid}/meta-page")
+def pick_meta_page(aid: str, body: PageIn):
+    try:
+        return social_auth.choose_meta_page(aid, body.page_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/social/auto-plan")
+def run_auto_plan(body: AutoPlanIn):
+    """Plan every kept, unplanned clip onto the account made for its streamer."""
+    lib = [c for c in clip_library() if not c.get("used")]
+    for c in lib:
+        c["full_path"] = _safe_clip_path(c["path"])
+    return auto_plan(lib, mode=body.mode if body.mode in ("plan", "auto") else "auto", only_kept=body.only_kept)
 
 
 @app.post("/api/social/accounts")
@@ -1650,7 +1763,8 @@ def schedule_post(body: SchedulePostIn):
     try:
         return schedule_clip_to_account(
             account_id=body.account_id, clip_path=clip, title=body.title,
-            description=body.description, target_time_iso=body.scheduled_time, mode=body.mode, meta=body.meta)
+            description=body.description, target_time_iso=body.scheduled_time, mode=body.mode, meta=body.meta,
+            source=body.source)
     except ValueError as e:
         raise HTTPException(400, str(e))
     except FileNotFoundError as e:
@@ -1708,14 +1822,22 @@ async def upload_custom_clip(file: UploadFile = File(...)):
             "path": os.path.relpath(target_path, ROOT).replace("\\", "/"), "full_path": target_path}
 
 
+def _job_streamer(j: Dict[str, Any]) -> str:
+    """Who the clip is of: the campaign's streamer, the YouTube channel, or the Twitch/Kick name."""
+    from clipper.social import streamer_from_url
+    camp = j.get("campaign") or {}
+    return (camp.get("streamer") or j.get("channel") or streamer_from_url(j.get("vod_input") or "") or "").strip()
+
+
 @app.get("/api/social/library")
 def clip_library():
-    """Every clip that can be planned: rendered job clips plus files dropped in from Explorer."""
+    """Every clip that can be planned: rendered job clips, live clips, plus files dropped in from Explorer."""
     taken = {os.path.normpath(os.path.abspath(e.get("clip_path", ""))).lower() for e in queue_view() if e["status"] != "FAILED"}
     out = []
     for j in sorted(load_jobs().values(), key=lambda x: x.get("created_at") or "", reverse=True):
         if j.get("is_dev_test"):
             continue
+        streamer = _job_streamer(j)
         for c in (j.get("clips") or []):
             p = c.get("path")
             if not p or c.get("status") == "REJECTED":
@@ -1724,7 +1846,31 @@ def clip_library():
             if os.path.isfile(full):
                 out.append({"path": p, "name": os.path.basename(p), "title": c.get("hook_title") or "", "job": j["id"],
                             "kept": c.get("status") == "KEPT", "meta": c.get("platforms") or {},
+                            "streamer": streamer,
+                            "source": {"job": j["id"], "start": c.get("start_seconds"), "end": c.get("end_seconds"),
+                                       "streamer": streamer},
                             "used": os.path.normpath(full).lower() in taken})
+    # live clips (each live stream folder is one "job" for the same-moment rule)
+    from clipper.social import streamer_from_url
+    live_root = os.path.join(ROOT, "clips", "live")
+    for mp in sorted(glob.glob(os.path.join(live_root, "*", "*_metadata.json")), reverse=True):
+        try:
+            with open(mp, "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception:
+            continue
+        full = m.get("path") or ""
+        if not full or not os.path.isfile(full) or m.get("status") == "REJECTED":
+            continue
+        rel = os.path.relpath(full, ROOT).replace("\\", "/")
+        sid = m.get("stream_id") or os.path.basename(os.path.dirname(mp))
+        streamer = (m.get("streamer") or streamer_from_url(m.get("stream_url") or "") or "").strip()
+        out.append({"path": rel, "name": os.path.basename(full), "title": m.get("hook_title") or "", "job": f"live:{sid}",
+                    "kept": m.get("status") == "KEPT", "meta": m.get("platforms") or {},
+                    "streamer": streamer,
+                    "source": {"job": f"live:{sid}", "start": m.get("start_seconds"), "end": m.get("end_seconds"),
+                               "streamer": streamer},
+                    "used": os.path.normpath(full).lower() in taken})
     cu = os.path.join(ROOT, "clips", "custom_uploads")
     if os.path.isdir(cu):
         for n in sorted(os.listdir(cu)):
