@@ -16,6 +16,24 @@ const fmt = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600
 const media = (p, bust) => p ? `/media?path=${encodeURIComponent(p)}${bust ? "&t=" + bust : ""}` : "";
 const poster = (p, bust) => p ? media(p.replace(/\.[a-zA-Z0-9]+$/, ".jpg"), bust) : "";
 const platformOf = l => /twitch\.tv/.test(l) ? "Twitch" : /youtu/.test(l) ? "YouTube" : /kick\.com/.test(l) ? "Kick" : /^[a-z]:\\|^\//i.test(l) ? "Local file" : "Link";
+/* Line icons (24px grid, drawn with the text colour). */
+const ICP = {
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  download: '<path d="M12 4v11M7 10.5l5 5 5-5"/><path d="M5 19.5h14"/>',
+  chevron: '<path d="M6 9l6 6 6-6"/>',
+  edit: '<path d="M4 20h4L19 9a2.1 2.1 0 00-3-3L5 17v3z"/><path d="M14.5 7.5l3 3"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 12.5A1.5 1.5 0 008.5 21h7a1.5 1.5 0 001.5-1.5L18 7M9 7V4.5A1.5 1.5 0 0110.5 3h3A1.5 1.5 0 0115 4.5V7"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  send: '<path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 15v4a1 1 0 001 1h14a1 1 0 001-1v-4"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 00-1-1H5a1 1 0 00-1 1v10a1 1 0 001 1h3"/>',
+  pause: '<path d="M9 5v14M15 5v14"/>',
+  play: '<path d="M8 5.5v13l10.5-6.5z"/>',
+  alert: '<path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17.5v.01"/>',
+  star: '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/>',
+  link: '<path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1"/>',
+};
+const ic = (name, size = 16) => `<svg class="ico" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${ICP[name] || ""}</svg>`;
 const SIG = { chat_rate: ["Chat speed", "#F2A93B"], chat_keywords: ["Chat words", "#ff4f8b"], streamer_loudness: ["Loudness", "#5aa8ff"], speech_energy: ["Speech", "#4CC38A"], youtube_heatmap: ["Replays", "#b78cff"] };
 const STAGES = [["download", "Download"], ["transcribe", "Transcribe"], ["detect", "Find moments"], ["selection", "Review"], ["render", "Render"]];
 
@@ -95,7 +113,7 @@ async function refreshSys() {
 /* ---------------- router ---------------- */
 function route() {
   const [r, arg] = (location.hash.slice(1) || "new").split("/");
-  S.route = r; S.arg = arg || null; S.focus = 0;
+  S.route = r; S.arg = arg || null; S.focus = 0; S.focusShown = false;
   $$("#nav a").forEach(a => a.classList.toggle("on", a.dataset.page === r));
   ({
     new: renderNew,
@@ -581,7 +599,7 @@ function renderQueue(full = true) {
         <button data-f="live" class="${S.queueFilter === 'live' ? 'on' : ''}">Live (${liveCount})</button>
       </div>
       <button class="btn ghost" id="clr">Clear finished</button>
-      <a class="btn pri" href="#new">＋ New run</a>
+      <a class="btn pri" href="#new">${ic("plus", 15)}New run</a>
     </div>
   </div>
   <div id="queue-items-box" class="col" style="gap:14px">${renderQueueItemsHtml(showVideos, showLive)}</div>`;
@@ -717,26 +735,25 @@ function renderClips() {
     return { ...s, filteredClips };
   }).filter(s => s.filteredClips.length > 0);
 
+  const stCount = st => sources.reduce((n, s) => n + s.clips.filter(c => (c.status || "PENDING").toLowerCase() === st).length, 0);
   main.innerHTML = `
-  <div class="head">
+  <div class="head clips-head">
     <div>
       <h1>Clips</h1>
-      <p>All viral clips separated by video and live stream source.</p>
-    </div>
-    <span class="sp"></span>
-    <div class="filter-bar">
-      <div class="seg" id="c-srcfilt">
-        <button data-sf="all" class="${sFilt === 'all' ? 'on' : ''}">All (${totalAllClips})</button>
-        <button data-sf="video" class="${sFilt === 'video' ? 'on' : ''}">Videos (${totalVideoClips})</button>
-        <button data-sf="live" class="${sFilt === 'live' ? 'on' : ''}">Live (${totalLiveClips})</button>
-      </div>
-      <div class="seg" id="c-stfilt">
-        ${["all", "kept", "pending", "rejected"].map(f => `<button data-stf="${f}" class="${statusFilt === f ? 'on' : ''}">${f}</button>`).join("")}
-      </div>
-      <input type="text" id="c-search" placeholder="Search clips..." value="${esc(S.clipSearch)}" style="width:160px;padding:6px 10px;font-size:12px">
+      <p>Every clip, grouped by the video or stream it came from.</p>
     </div>
   </div>
-  <p class="muted small" style="margin:-8px 0 16px"><span class="kbd">J</span>/<span class="kbd">K</span> move · <span class="kbd">Space</span> play · <span class="kbd">Y</span> keep · <span class="kbd">N</span> reject · <span class="kbd">1</span>–<span class="kbd">4</span> layout</p>
+  <div class="clip-filters">
+    <div class="seg" id="c-srcfilt" aria-label="Source">
+      ${[["all", "All", totalAllClips], ["video", "Videos", totalVideoClips], ["live", "Live", totalLiveClips]].map(([k, l, n]) => `<button data-sf="${k}" class="${sFilt === k ? "on" : ""}">${l} <span class="n">${n}</span></button>`).join("")}
+    </div>
+    <div class="seg" id="c-stfilt" aria-label="Status">
+      ${[["all", "Any status"], ["pending", "To review"], ["kept", "Kept"], ["rejected", "Rejected"]].map(([f, l]) => `<button data-stf="${f}" class="${statusFilt === f ? "on" : ""}">${l}${f === "all" ? "" : ` <span class="n">${stCount(f)}</span>`}</button>`).join("")}
+    </div>
+    <input type="search" id="c-search" placeholder="Search titles and words" value="${esc(S.clipSearch)}">
+    <span class="sp"></span>
+    <p class="muted small keys-hint" title="Keyboard shortcuts"><span class="kbd">J</span><span class="kbd">K</span> move <span class="kbd">Space</span> play <span class="kbd">Y</span> keep <span class="kbd">N</span> reject <span class="kbd">E</span> edit</p>
+  </div>
   <div id="clips-sources-container">
     ${matchingSources.length ? matchingSources.map(renderSourceSectionHtml).join("") : `
       <div class="empty">
@@ -751,138 +768,145 @@ function renderClips() {
   $$("#c-stfilt button").forEach(b => b.onclick = () => { S.clipStatusFilter = b.dataset.stf; renderClipsKeepScroll(); });
   const sInp = $("#c-search");
   if (sInp) {
-    sInp.oninput = () => { S.clipSearch = sInp.value; renderClipsKeepScroll(); };
+    sInp.oninput = () => {
+      S.clipSearch = sInp.value;
+      renderClipsKeepScroll();
+      const again = $("#c-search");  // the page was redrawn: keep typing in the new box
+      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+    };
   }
 
   setupClipsDelegated();
+  S.keys = clipKeys;
+  if (S.focusShown) markFocusCard(false);
+}
+
+function markFocusCard(scroll = true) {
+  const cards = $$("#clips-sources-container .clip");
+  if (!cards.length) return null;
+  S.focus = Math.max(0, Math.min(cards.length - 1, S.focus || 0));
+  cards.forEach((c, n) => c.classList.toggle("focus", n === S.focus));
+  if (scroll) cards[S.focus].scrollIntoView({ block: "nearest", behavior: "smooth" });
+  return cards[S.focus];
+}
+
+/* Clips page keys: J/K move, Space play, Y keep, N reject, E edit. */
+function clipKeys(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || $("#studio-editor-modal, .modal-bg")) return;
+  if (e.target.closest && e.target.closest("input, textarea, select, video, [contenteditable]")) return;
+  const k = e.key.toLowerCase();
+  if (!["j", "k", " ", "y", "n", "e"].includes(k)) return;
+  e.preventDefault();
+  if (k === "j" || k === "k") {
+    S.focus = (S.focus || 0) + (S.focusShown ? (k === "j" ? 1 : -1) : 0);
+    S.focusShown = true;
+    markFocusCard();
+    return;
+  }
+  S.focusShown = true;
+  const card = markFocusCard(false);
+  if (!card) return;
+  if (k === " ") { const v = $("video", card); if (v) v.paused ? v.play() : v.pause(); }
+  else if (k === "y") $('[data-st="KEPT"]', card)?.click();
+  else if (k === "n") $('[data-st="REJECTED"]', card)?.click();
+  else if (k === "e") $("[data-open-editor]", card)?.click();
 }
 
 function renderSourceSectionHtml(source) {
   const isLive = source.type === "live";
   const keptCount = source.clips.filter(c => c.status === "KEPT").length;
-  const thumbHtml = source.thumbnail
-    ? `<img src="${esc(source.thumbnail)}" class="source-thumb" alt="">`
-    : `<div class="source-thumb-fallback">${isLive ? '' : '▶'}</div>`;
-
+  const shut = (S.closedSources || new Set()).has(source.id);
+  const site = source.url ? platformOf(source.url) : ({ twitch: "Twitch", youtube: "YouTube", kick: "Kick" }[source.platform] || "");
+  const bits = [isLive ? "Live" : "Video", source.streamer, site, source.created_at, `${source.clips.length} clip${source.clips.length === 1 ? "" : "s"}`]
+    .filter(Boolean).map(b => `<span>${esc(b)}</span>`).join("");
+  const shown = source.filteredClips.length !== source.clips.length ? ` · showing ${source.filteredClips.length}` : "";
   return `
-  <section class="source-section" data-sid="${esc(source.id)}">
-    <div class="source-card ${isLive ? 'is-live' : 'is-vod'}">
-      ${thumbHtml}
+  <section class="source-section ${shut ? "shut" : ""}" data-sid="${esc(source.id)}">
+    <div class="source-card ${isLive ? "is-live" : "is-vod"}">
+      <button class="ib src-toggle" data-src-toggle="${esc(source.id)}" title="${shut ? "Show clips" : "Hide clips"}" aria-expanded="${!shut}">${ic("chevron")}</button>
+      ${source.thumbnail ? `<img src="${esc(source.thumbnail)}" class="source-thumb" alt="" loading="lazy">` : `<div class="source-thumb-fallback">${ic("play", 18)}</div>`}
       <div class="source-info">
         ${source.url
-          ? `<a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="${esc(source.title)}">${esc(source.title)}</a>`
-          : `<span class="source-title" title="${esc(source.title)}">${esc(source.title)}</span>`}
-        <div class="source-meta">
-          <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? 'Live Stream' : 'Video'}</span>
-          ${isLive && source.streamer ? `<span class="chip">${esc(source.streamer)}</span>` : ''}
-          <span class="chip">${source.url ? platformOf(source.url) : esc(source.platform === "twitch" ? "Twitch" : source.platform === "youtube" ? "YouTube" : "Live")}</span>
-          ${source.created_at ? `<span class="muted small mono">${esc(source.created_at)}</span>` : ''}
-          <span class="chip ok">${keptCount} kept</span>
-          <span class="chip">${source.clips.length} clips</span>
-          ${source.campaign ? `<span class="chip">${esc(source.campaign.name || source.campaign.id)}</span>` : ''}
-        </div>
+          ? `<a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="Open the ${isLive ? "stream" : "video"}">${esc(source.title)}</a>`
+          : `<span class="source-title">${esc(source.title)}</span>`}
+        <div class="source-meta">${bits}${keptCount ? `<span class="kept-n">${keptCount} kept</span>` : ""}<span class="muted">${shown}</span>${source.campaign ? `<span>${esc(source.campaign.name || source.campaign.id)}</span>` : ""}</div>
       </div>
       <div class="source-actions">
-        ${!isLive ? `<button class="btn sm pri" data-exp-job="${source.id}">Export ${keptCount} kept</button>` : ''}
-        ${!isLive ? `<button class="btn sm ghost danger" data-del-job="${source.id}" title="Delete this run and all its clips">Delete Run ✕</button>` : ''}
+        ${!isLive ? `<button class="btn sm" data-exp-job="${source.id}" ${keptCount ? "" : "disabled"} title="${keptCount ? "Copy the kept clips and captions to a folder" : "Keep some clips first"}">${ic("download", 14)}Export kept</button>` : ""}
+        ${!isLive ? `<button class="ib danger" data-del-job="${source.id}" title="Delete this run and all its clips">${ic("trash")}</button>` : ""}
       </div>
     </div>
-    <div class="clips" style="margin-bottom:20px">
-      ${source.filteredClips.map((c, n) => renderSingleClipHtml(c, n, source)).join("")}
-    </div>
+    ${shut ? "" : `<div class="clips">${source.filteredClips.map((c, n) => renderSingleClipHtml(c, n, source)).join("")}</div>`}
   </section>`;
 }
 
-function renderSingleClipHtml(c, n, source) {
+/* Plain words for the automatic quality check (shown only when something looks off). */
+function qcIssues(c) {
   const qc = c.qc || {};
-  const qcCls = { PASS: "ok", WARN: "warn", FAIL: "bad" }[qc.status] || "";
+  const out = [];
+  if (qc.status && qc.status !== "PASS") out.push(...(qc.flags || []));
+  if (qc.possible_music && !out.some(f => /music/i.test(f))) out.push("Might have copyrighted music in it");
+  if (c.is_flagged) out.push("Has risky words: " + (c.flagged_words || []).join(", "));
+  return out;
+}
+
+function renderSingleClipHtml(c, n, source) {
   const p = c.platforms || {};
-  const lay0 = (c.layout || "gameplay").toLowerCase();
-  const lay = lay0 === "duo" ? "split" : lay0;
   const isKept = c.status === "KEPT";
   const isRej = c.status === "REJECTED";
   const timeKey = c.rendered_at || c.created_at || "";
   const fn = c.filename || (c.path ? c.path.split(/[\\/]/).pop() : `clip_${n}`);
+  const issues = qcIssues(c);
+  const bad = (c.qc || {}).status === "FAIL";
+  const open = (S.openCards || new Set()).has(fn);
+  const title = (c.hook_title || "").trim();
+  const ss = c.sub_scores;
+  const rating = c.user_rating || 0;
 
   return `
-  <div class="clip ${isKept ? 'kept' : ''} ${isRej ? 'rej' : ''}" data-path="${esc(c.path || '')}" data-fn="${esc(fn)}" data-jid="${esc(c._jobId || '')}" data-idx="${c._jobIndex ?? ''}" data-live="${c._sourceType === 'live' ? '1' : '0'}">
+  <div class="clip ${isKept ? "kept" : ""} ${isRej ? "rej" : ""} ${open ? "open" : ""}" data-path="${esc(c.path || "")}" data-fn="${esc(fn)}" data-jid="${esc(c._jobId || "")}" data-idx="${c._jobIndex ?? ""}" data-live="${c._sourceType === "live" ? "1" : "0"}">
     <div class="phone">
-      <video src="${media(c.path, timeKey)}#t=0.001" poster="${poster(c.path, timeKey)}" controls preload="metadata" playsinline></video>
+      <video src="${media(c.path, timeKey)}#t=0.001" poster="${poster(c.path, timeKey)}" controls preload="none" playsinline></video>
       <div class="ov">
-        ${qc.status ? `<span class="chip ${qcCls}" title="${esc((qc.flags || []).join("\n"))}">QC ${qc.status}</span>` : ""}
-        ${c.is_flagged ? `<span class="chip bad" title="${esc((c.flagged_words || []).join(", "))}">Risk words</span>` : ""}
-        ${qc.possible_music ? `<span class="chip warn">Music?</span>` : ""}
+        ${isKept ? `<span class="tag-st ok">${ic("check", 12)}Kept</span>` : isRej ? `<span class="tag-st">${ic("x", 12)}Rejected</span>` : ""}
+        ${issues.length ? `<span class="tag-st ${bad ? "bad" : "warn"}" title="${esc(issues.join("\n"))}">${ic("alert", 12)}${issues.length === 1 ? "1 thing to check" : issues.length + " things to check"}</span>` : ""}
       </div>
       ${c.busy ? `<div class="busy"><div class="spin"></div>Re-rendering…</div>` : ""}
     </div>
     <div class="body">
-      <div class="row" style="justify-content:space-between">
-        <span class="mono small muted">${fmt(c.start_seconds || 0)} · ${Math.round(c.duration || 0)}s</span>
-        <span class="chip">${(+(c.hype_score || 0)).toFixed(1)} hype</span>
-      </div>
-      ${c.sub_scores ? `
-        <div class="row" style="gap:4px;margin:3px 0 6px;flex-wrap:wrap">
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Opening hook power (0-10)">Hook ${c.sub_scores.hook ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Story flow & pacing (0-10)">Flow ${c.sub_scores.flow ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Streamer emotion / energy (0-10)">Emo ${c.sub_scores.emotion ?? "-"}</span>
-          <span class="chip" style="font-size:10px;padding:2px 6px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Standalone clarity (0-10)">Solo ${c.sub_scores.standalone ?? "-"}</span>
-        </div>
-      ` : ""}
+      <div class="ctitle ${title ? "" : "muted"}" title="${esc(c.transcript || title)}">${esc(title || "No title yet")}</div>
+      <div class="cmeta"><span title="Where it starts in the stream">${fmt(c.start_seconds || 0)}</span><span>${Math.round(c.duration || 0)}s</span><span title="How strong the moment looked, out of 10">${(+(c.hype_score || 0)).toFixed(1)} hype</span>${rating ? `<span class="rated" title="Your rating">${ic("star", 11)}${rating}</span>` : ""}${c.assigned_account ? `<span class="inplan" title="In the publish plan for ${esc(c.assigned_account)}">${ic("send", 11)}Planned</span>` : ""}</div>
       ${c.error ? `<div class="small" style="color:var(--bad)">${esc(c.error)}</div>` : ""}
-      <div class="col">
-        <span class="lbl">Hook title</span>
-        <input type="text" data-hook value="${esc(c.hook_title || "")}" maxlength="60" placeholder="No hook">
+      <div class="cacts">
+        <button class="ib keep ${isKept ? "on" : ""}" data-st="KEPT" title="${isKept ? "Kept (click to undo)" : "Keep"} · Y">${ic("check")}</button>
+        <button class="ib rej ${isRej ? "on" : ""}" data-st="REJECTED" title="${isRej ? "Rejected (click to undo)" : "Reject"} · N">${ic("x")}</button>
+        <button class="btn sm pri cedit" data-open-editor title="Open in the editor · E">${ic("edit", 14)}Edit</button>
+        <button class="ib more" data-more title="${open ? "Show less" : "More: download, rating, captions, publish"}" aria-expanded="${open}">${ic("chevron")}</button>
       </div>
-      <div class="row" style="justify-content:space-between;align-items:center">
-        <div class="seg" data-lay>
-          ${[["split", "Split"], ["gameplay", "Framed"], ["irl", "Follow"], ["face", "Face"]].map(([v, l]) => `<button data-v="${v}" class="${lay === v ? "on" : ""}">${l}</button>`).join("")}
-        </div>
-        ${c._sourceType === "video" ? `<button class="btn sm" data-rr ${c.busy ? "disabled" : ""}>Re-render</button>` : ""}
-      </div>
-      <div class="acts">
-        <button class="btn keep ${isKept ? "on" : ""}" data-st="KEPT">✓ Keep</button>
-        <button class="btn rej ${isRej ? "on" : ""}" data-st="REJECTED">✕ Reject</button>
-      </div>
-      <div class="row" style="gap:8px;flex-wrap:nowrap">
-        <button class="btn pri sm" data-open-editor style="flex:1;font-weight:700">Edit in Studio</button>
-        <a class="btn sm" href="${media(c.path)}" download title="Download the clip">⬇</a>
-        ${c._sourceType === "live" ? `<button class="btn sm ghost danger" data-del-live-clip="${esc(fn)}" title="Delete this clip"></button>` : ""}
-      </div>
-
-      <!-- AI Training Rating Bar -->
-      <div class="rating-box" style="margin: 8px 0;">
-        <div class="row" style="justify-content:space-between;align-items:center">
-          <span class="small" style="font-weight:600;font-size:11px;color:var(--tx)">Train AI Judge:</span>
-          <div class="star-rating" data-fn="${esc(fn)}">
-            ${[1, 2, 3, 4, 5].map(star => `
-              <span class="star-btn ${(c.user_rating || 0) >= star ? 'active' : ''}" data-star="${star}" title="Rate ${star}/5 stars">★</span>
-            `).join('')}
-            <span class="rating-val small mono" style="margin-left:4px;color:var(--ac);font-weight:bold">${c.user_rating ? c.user_rating + '/5' : 'Rate'}</span>
+      <div class="cmore" ${open ? "" : "hidden"}>
+        ${issues.length ? `<div class="cm-sec"><span class="lbl">Things to check</span><ul class="issues">${issues.map(f => `<li>${esc(f)}</li>`).join("")}</ul></div>` : ""}
+        ${ss ? `<div class="cm-sec"><span class="lbl">Scores out of 10</span><div class="scores">${[["Hook", ss.hook, "How strong the start is"], ["Flow", ss.flow, "Story and pacing"], ["Energy", ss.emotion, "The streamer's reaction"], ["Stands alone", ss.standalone, "Makes sense without the stream"]].map(([l, v, t]) => `<span title="${t}">${l} <b>${v ?? "–"}</b></span>`).join("")}</div></div>` : ""}
+        <div class="cm-sec">
+          <span class="lbl">Your rating <span class="muted" style="font-weight:400">(teaches the AI judge your taste)</span></span>
+          <div class="row" style="gap:10px;align-items:center;flex-wrap:wrap">
+            <div class="star-rating" data-fn="${esc(fn)}">${[1, 2, 3, 4, 5].map(st => `<span class="star-btn ${rating >= st ? "active" : ""}" data-star="${st}" title="${st} of 5">${ic("star", 16)}</span>`).join("")}</div>
+          </div>
+          <div class="row" style="gap:4px;flex-wrap:wrap">
+            ${[["viral", "Great payoff"], ["reaction", "Good reaction"], ["cut_early", "Ends too early"], ["hollow", "Nothing happens"]].map(([tag, label]) => `<button class="fchip ${c.user_tag === tag ? "on" : ""}" data-tag="${tag}" data-fn="${esc(fn)}">${label}</button>`).join("")}
           </div>
         </div>
-        <div class="row" style="gap:4px;flex-wrap:wrap;margin-top:4px">
-          ${[
-            ["viral", "Viral Payoff"],
-            ["reaction", "Good Reaction"],
-            ["cut_early", "Cut Early"],
-            ["hollow", "Hollow"]
-          ].map(([tag, label]) => `
-            <button class="fchip ${(c.user_tag === tag) ? 'on' : ''}" data-tag="${tag}" data-fn="${esc(fn)}">${label}</button>
-          `).join('')}
-        </div>
-      </div>
-
-      ${c.assigned_account ? `<div class="row small" style="background:var(--s2);padding:6px 10px;border-radius:6px"><span style="color:var(--ac);font-weight:600">✓ In Publish plan: ${esc(c.assigned_account)}</span></div>` : `<button class="btn sm" data-pub>Add to Publish plan</button>`}
-      <details class="cap-details">
-        <summary>Post captions</summary>
-        <div class="col" style="margin-top:8px">
-          <div class="tabs" data-tabs>
-            ${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button class="btn sm ${t ? "ghost" : ""}" data-tab="${k}">${l}</button>`).join("")}
-          </div>
+        <div class="cm-sec">
+          <span class="lbl">Post captions</span>
+          <div class="seg capseg" data-tabs>${[["youtube", "Shorts"], ["tiktok", "TikTok"], ["reels", "Reels"], ["x", "X"]].map(([k, l], t) => `<button data-tab="${k}" class="${t ? "" : "on"}">${l}</button>`).join("")}</div>
           <div class="capbox" data-cap>${esc(capText(p, "youtube"))}</div>
-          <button class="btn sm" data-copy>Copy caption</button>
         </div>
-      </details>
+        <div class="row cm-foot">
+          <button class="btn sm" data-copy>${ic("copy", 14)}Copy caption</button>
+          <a class="btn sm" href="${media(c.path)}" download="${esc(fn)}">${ic("download", 14)}Download</a>
+          ${c.assigned_account ? "" : `<button class="btn sm" data-pub>${ic("send", 14)}Add to publish plan</button>`}
+          ${c._sourceType === "live" ? `<button class="btn sm ghost danger" data-del-live-clip="${esc(fn)}" title="Delete this clip's video (your rating is kept)">${ic("trash", 14)}Delete</button>` : ""}
+        </div>
+      </div>
     </div>
   </div>`;
 }
@@ -893,7 +917,6 @@ function setupClipsDelegated() {
     const jid = el.dataset.jid;
     const idx = parseInt(el.dataset.idx, 10);
     const fn = el.dataset.fn;
-    let tab = "youtube";
 
     const getClipObj = () => {
       return isLive 
@@ -919,34 +942,28 @@ function setupClipsDelegated() {
       };
     }
 
-    $$("[data-lay] button", el).forEach(b => b.onclick = () => {
-      $$("[data-lay] button", el).forEach(x => x.classList.toggle("on", x === b));
-    });
-
-    const rrBtn = $("[data-rr]", el);
-    if (rrBtn) {
-      rrBtn.onclick = async () => {
-        const layout = $("[data-lay] .on", el)?.dataset?.v || "split";
-        const hook = $("[data-hook]", el)?.value || "";
-        try {
-          await api(`/api/jobs/${jid}/clips/${idx}/rerender`, { method: "POST", body: { layout, hook_title: hook } });
-          toast("Re-rendering in background");
-          refresh();
-        } catch (e) { toast(e.message, true); }
-      };
-    }
-
     $$("[data-st]", el).forEach(b => b.onclick = async () => {
-      const st = b.dataset.st;
-      if (!isLive && jid) {
-        try {
-          await api(`/api/jobs/${jid}/clips/${idx}/status`, { method: "POST", body: { status: st } });
-          refresh();
-        } catch (e) { toast(e.message, true); }
-      } else {
-        toast(`Marked ${st}`);
-      }
+      const st = b.classList.contains("on") ? "PENDING" : b.dataset.st;  // second click undoes
+      try {
+        if (isLive) await api(`/api/live/clips/${encodeURIComponent(fn)}/status`, { method: "POST", body: { status: st } });
+        else if (jid) await api(`/api/jobs/${jid}/clips/${idx}/status`, { method: "POST", body: { status: st } });
+        const c = getClipObj(); if (c) c.status = st;
+        el.classList.toggle("kept", st === "KEPT"); el.classList.toggle("rej", st === "REJECTED");
+        $$("[data-st]", el).forEach(x => x.classList.toggle("on", x.dataset.st === st));
+        refresh();
+      } catch (e) { toast(errMsg(e), true); }
     });
+
+    const moreBtn = $("[data-more]", el);
+    if (moreBtn) moreBtn.onclick = () => {
+      S.openCards = S.openCards || new Set();
+      const open = !S.openCards.has(fn);
+      open ? S.openCards.add(fn) : S.openCards.delete(fn);
+      el.classList.toggle("open", open);
+      $(".cmore", el).hidden = !open;
+      moreBtn.setAttribute("aria-expanded", open);
+      moreBtn.title = open ? "Show less" : "More: download, rating, captions, publish";
+    };
 
     const pubBtn = $("[data-pub]", el);
     if (pubBtn) {
@@ -957,11 +974,9 @@ function setupClipsDelegated() {
     }
 
     $$("[data-tab]", el).forEach(b => b.onclick = () => {
-      tab = b.dataset.tab;
-      $$("[data-tab]", el).forEach(x => x.classList.toggle("ghost", x !== b));
-      const job = (S.jobs || []).find(j => j.id === jid);
-      const c = job ? (job.clips || [])[idx] : null;
-      if (c) $("[data-cap]", el).textContent = capText(c.platforms || {}, tab);
+      $$("[data-tab]", el).forEach(x => x.classList.toggle("on", x === b));
+      const c = getClipObj();
+      if (c) $("[data-cap]", el).textContent = capText(c.platforms || {}, b.dataset.tab);
     });
 
     $("[data-copy]", el).onclick = async () => {
@@ -973,7 +988,7 @@ function setupClipsDelegated() {
       const star = parseInt(btn.dataset.star, 10);
       try {
         await api("/api/clips/feedback", { method: "POST", body: { filename: fn, rating: star } });
-        toast(`Rated ${star}/5 · AI judge trained!`);
+        toast(`Rated ${star} of 5`);
         refresh();
       } catch (e) { toast(e.message, true); }
     });
@@ -1000,6 +1015,13 @@ function setupClipsDelegated() {
         } catch (e) { toast(e.message, true); }
       };
     }
+  });
+
+  $$("[data-src-toggle]").forEach(b => b.onclick = () => {
+    S.closedSources = S.closedSources || new Set();
+    const id = b.dataset.srcToggle;
+    S.closedSources.has(id) ? S.closedSources.delete(id) : S.closedSources.add(id);
+    renderClipsKeepScroll();
   });
 
   // Source-level actions (Export, Delete job)
@@ -3472,10 +3494,10 @@ async function renderSchedule(force = true) {
     ${accounts.map(a => `<button class="acc-chip ${a.id === PUB.acct && !PUB.adding ? "on" : ""}" data-acc="${esc(a.id)}"><b>${esc(a.name)}</b>
       <span class="small muted">${a.today_count}/${a.max_clips_per_day} today</span>
       <span class="quota-bar ${a.today_count >= a.max_clips_per_day ? "full" : ""}" style="width:64px"><div style="width:${Math.min(100, 100 * a.today_count / Math.max(1, a.max_clips_per_day))}%"></div></span></button>`).join("")}
-    <button class="btn" id="acc-add">＋ Add account</button>
+    <button class="btn" id="acc-add">${ic("plus", 15)}Add account</button>
   </div>
 
-  ${!accounts.length && !PUB.adding ? `<div class="empty"><b>No accounts yet</b>An account is one of your creator identities (for example "Kai clips"). Add the platforms it uses, and a daily limit.<br><br><button class="btn pri" id="acc-first">＋ Add your first account</button></div>` : ""}
+  ${!accounts.length && !PUB.adding ? `<div class="empty"><b>No accounts yet</b>An account is one of your creator identities (for example "Kai clips"). Add the platforms it uses, and a daily limit.<br><br><button class="btn pri" id="acc-first">${ic("plus", 15)}Add your first account</button></div>` : ""}
 
   ${forming ? accountForm(editing) : ""}
 
@@ -3560,7 +3582,7 @@ function uploadAppsCard(info, open) {
       <div class="app-h"><b>YouTube</b> ${ok(info.has_client_secret)}</div>
       <div class="small muted">Google Cloud Console → new project → enable <b>YouTube Data API v3</b> → OAuth consent screen → Credentials → OAuth client ID, type <b>Desktop app</b> → download the JSON.
         Uploads stay <b>private</b> until Google audits the project (YouTube API Services audit form).</div>
-      ${info.has_client_secret ? "" : `<input type="file" id="yt-secret" accept=".json" class="small">`}
+      ${info.has_client_secret ? "" : `<label class="btn sm filebtn">${ic("send", 14)}Upload the client JSON file<input type="file" id="yt-secret" accept=".json" hidden></label>`}
     </div>
     <div class="app-row">
       <div class="app-h"><b>TikTok</b> ${ok(tt.ready)} ${tt.audited ? '<span class="chip ok">Audited</span>' : ""}</div>
@@ -4421,7 +4443,7 @@ async function renderCampaigns() {
   const list = v => (v || []).join(", ");
   const ov = cur.overlay || {};
   main.innerHTML = `
-  <div class="head"><div><h1>Campaigns</h1><p>Each campaign's rules get applied to every clip automatically.</p></div><span class="sp"></span><a class="btn pri" href="#campaigns/new">＋ New campaign</a></div>
+  <div class="head"><div><h1>Campaigns</h1><p>Each campaign's rules get applied to every clip automatically.</p></div><span class="sp"></span><a class="btn pri" href="#campaigns/new">${ic("plus", 15)}New campaign</a></div>
   <div class="grid2" style="grid-template-columns:280px 1fr">
     <div class="camp-list">${S.campaigns.map(c => {
       const a = S.accounts.find(x => x.id === c.assigned_account_id);
@@ -4511,7 +4533,7 @@ async function renderBounties(force = true) {
       <p>Keep track of clipping reward pools (Vyro, Whop, streamer Discords). Link each one to your creator account so clips post under the right name.</p>
     </div>
     <div class="row" style="gap:8px">
-      <button class="btn ${BOUNTIES.adding ? "" : "pri"}" id="bounty-toggle-add">${BOUNTIES.adding ? "✕ Close Form" : "＋ Add Custom Bounty"}</button>
+      <button class="btn ${BOUNTIES.adding ? "" : "pri"}" id="bounty-toggle-add">${BOUNTIES.adding ? "Close form" : `${ic("plus", 15)}Add bounty`}</button>
       <a class="btn" href="#schedule">Manage Accounts (${accounts.length})</a>
     </div>
   </div>
@@ -4524,7 +4546,7 @@ async function renderBounties(force = true) {
         <b style="color:var(--warn)">No Creator Accounts Configured Yet</b>
         <div class="small muted" style="margin-top:2px">Set up your creator accounts (YouTube channel, TikTok handle, IG reels, FB page) in Publish & Schedule so you can link them to these bounties.</div>
       </div>
-      <a class="btn sm pri" href="#schedule">＋ Add Your First Account</a>
+      <a class="btn sm pri" href="#schedule">${ic("plus", 15)}Add Your First Account</a>
     </div>
   </div>` : `
   <div class="row small muted" style="margin-bottom:14px;gap:12px;align-items:center;flex-wrap:wrap;background:var(--s1);padding:10px 14px;border-radius:var(--r);border:1px solid var(--line)">

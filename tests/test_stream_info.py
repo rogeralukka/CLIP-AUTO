@@ -76,3 +76,21 @@ def test_dated_folder_is_not_a_stream_id():
     import server
     assert server._live_stream_id({}, "clips/live/2026-11-20/a_metadata.json") == ""
     assert server._live_stream_id({}, "clips/live/yt_fakespeed/a_metadata.json") == "yt_fakespeed"
+
+
+def test_live_clip_keep_and_undo(tmp_path, monkeypatch):
+    import json
+    import server
+    from starlette.testclient import TestClient
+    day = tmp_path / "clips" / "live" / "2026-12-05"
+    day.mkdir(parents=True)
+    meta = day / "live_yt_abc_1_metadata.json"
+    meta.write_text(json.dumps({"filename": "live_yt_abc_1.mp4", "hook_title": "x"}))
+    monkeypatch.setattr(server, "ROOT", str(tmp_path))
+    c = TestClient(server.app)
+    assert c.post("/api/live/clips/live_yt_abc_1.mp4/status", json={"status": "KEPT"}).status_code == 200
+    assert json.loads(meta.read_text())["status"] == "KEPT"
+    c.post("/api/live/clips/live_yt_abc_1.mp4/status", json={"status": "PENDING"})
+    assert json.loads(meta.read_text())["status"] == "PENDING"
+    assert c.post("/api/live/clips/nope.mp4/status", json={"status": "KEPT"}).status_code == 404
+    assert c.post("/api/live/clips/live_yt_abc_1.mp4/status", json={"status": "MAYBE"}).status_code == 400

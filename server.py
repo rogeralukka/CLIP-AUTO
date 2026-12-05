@@ -1350,6 +1350,30 @@ def live_save_recording(sid: str):
     return {"ok": True, "path": rel_path, "filename": dest_name, "size_mb": size_mb}
 
 
+@app.post("/api/live/clips/{filename}/status")
+def live_clip_status(filename: str, body: ClipStatus):
+    """Keep / reject a live clip (saved in its metadata file next to the video)."""
+    global _live_clips_cache_time
+    clean = os.path.basename(filename)
+    base = os.path.splitext(clean)[0]
+    hits = glob.glob(os.path.join(ROOT, "clips", "live", "*", f"{glob.escape(base)}_metadata.json"))
+    if not hits:
+        raise HTTPException(404, "Couldn't find this clip's details file")
+    status = (body.status or "").upper()
+    if status not in ("KEPT", "REJECTED", "PENDING"):
+        raise HTTPException(400, "Status must be KEPT, REJECTED or PENDING")
+    path = hits[0]
+    with open(path, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    meta["status"] = status
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    os.replace(tmp, path)
+    _live_clips_cache_time = 0.0  # show it on the next refresh
+    return {"ok": True, "status": status}
+
+
 @app.delete("/api/live/clips/{filename}")
 def live_delete_clip(filename: str, purge: bool = False):
     """Delete clip media file to reclaim storage while permanently preserving AI rating & taste data."""
