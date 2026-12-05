@@ -95,3 +95,9 @@ data/scripts/
 
 
 
+
+# Stream titles looked up for live clips (local cache)
+data/stream_info.json
+config/bounties.json
+config/social_accounts.yaml
+config/scheduled_posts.json

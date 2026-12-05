@@ -100,15 +100,48 @@ def _token_path(account_id: str, platform: str) -> str:
 # accounts (no secrets in here - this file is just names and handles)
 # ---------------------------------------------------------------------------
 
+# Made-up test accounts an earlier build left in the account list. They never had a login.
+_FAKE_HANDLES = {"kaidailyclips", "kaicenat_highlights", "kaireels_daily", "kai daily moments"}
+
+
+def _is_leftover_fake(aid: str, acc: Dict[str, Any]) -> bool:
+    handles = {str((v or {}).get("handle") or "").strip().lstrip("@").lower()
+               for v in (acc.get("platforms") or {}).values() if isinstance(v, dict)}
+    if not handles & _FAKE_HANDLES:
+        return False
+    has_login = any(os.path.isfile(_token_path(aid, p)) for p in PLATFORMS + ("meta_login",)) or \
+        os.path.isfile(os.path.join(TOKENS_DIR, f"yt_token_{aid}.json"))
+    return not has_login
+
+
 def load_accounts() -> Dict[str, Dict[str, Any]]:
     if not os.path.isfile(ACCOUNTS_FILE):
         return {}
     try:
         with open(ACCOUNTS_FILE, "r", encoding="utf-8") as f:
-            return (yaml.safe_load(f) or {}).get("accounts") or {}
+            accounts = (yaml.safe_load(f) or {}).get("accounts") or {}
     except Exception as e:
         logger.error("Error loading %s: %s", ACCOUNTS_FILE, e)
         return {}
+    fake = [aid for aid, acc in accounts.items() if isinstance(acc, dict) and _is_leftover_fake(aid, acc)]
+    if fake:
+        for aid in fake:
+            del accounts[aid]
+        save_accounts(accounts)
+        _drop_posts_for(set(fake))
+        logger.info("Removed %d made-up test account(s): %s", len(fake), ", ".join(fake))
+    return accounts
+
+
+def _drop_posts_for(account_ids: set) -> None:
+    """Plan entries of removed made-up accounts (nothing was ever uploaded for them)."""
+    try:
+        posts = load_schedule_queue()
+        keep = [p for p in posts if not (isinstance(p, dict) and p.get("account_id") in account_ids)]
+        if len(keep) != len(posts):
+            save_schedule_queue(keep)
+    except Exception as e:
+        logger.warning("Could not tidy the plan after removing test accounts: %s", e)
 
 
 def save_accounts(accounts: Dict[str, Dict[str, Any]]) -> None:

@@ -107,7 +107,7 @@ def _restore_active_sessions():
                 url = item.get("url")
                 if not url or url in restored_urls:
                     continue
-                camp = load_campaign(item.get("campaign_id")) if item.get("campaign_id") else None
+                camp = _campaign_or_none(item.get("campaign_id"))
                 lc = LiveStreamClipper(
                     stream_url=url,
                     quality=item.get("quality"),
@@ -1080,6 +1080,62 @@ def _enrich_clip_crop(c: Dict[str, Any], job: Optional[Dict[str, Any]] = None) -
             pass
 
 
+def _campaign_or_none(cid: Optional[str]) -> Optional[Dict[str, Any]]:
+    """A campaign by id, or None when it was deleted (old runs may still point at one)."""
+    if not cid or cid == "none":
+        return None
+    try:
+        return load_campaign(cid)
+    except Exception:
+        logger.warning(f"Campaign {cid} no longer exists; continuing without it")
+        return None
+
+
+def _session_title(v: Dict[str, Any]) -> str:
+    try:
+        from clipper import stream_info
+        c = v.get("clipper")
+        sid = getattr(c, "stream_id", "") if c else ""
+        return stream_info.describe(sid, v.get("url") or "").get("stream_title", "") if sid else ""
+    except Exception:
+        return ""
+
+
+def _live_stream_id(c_data: Dict[str, Any], meta_path: str = "") -> str:
+    """Which stream a live clip came from. Newer clips save it; older ones still have the
+    recording path (downloads/live_buffer/<stream id>/live_stream.ts)."""
+    sid = (c_data.get("stream_id") or "").strip()
+    if not sid and c_data.get("buffer_file"):
+        sid = os.path.basename(os.path.dirname(str(c_data["buffer_file"]).replace("\\", "/")))
+    if not sid and meta_path:
+        folder = os.path.basename(os.path.dirname(meta_path))
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", folder):  # dated folders hold many streams
+            sid = folder
+    return sid
+
+
+def _attach_stream_info(c_data: Dict[str, Any], meta_path: str = "") -> None:
+    """Give a live clip its stream title and channel (looked up once per stream, in the background)."""
+    from clipper import stream_info
+    sid = _live_stream_id(c_data, meta_path)
+    if not sid:
+        return
+    c_data["stream_id"] = sid
+    url = c_data.get("stream_url") or ""
+    try:
+        stream_info.ensure(sid, url)
+        si = stream_info.describe(sid, url)
+    except Exception:
+        return
+    if si.get("stream_title") and not c_data.get("stream_title"):
+        c_data["stream_title"] = si["stream_title"]
+    if si.get("stream_url") and not c_data.get("stream_url"):
+        c_data["stream_url"] = si["stream_url"]
+    if si.get("stream_channel"):
+        c_data["stream_channel"] = c_data.get("streamer") or si["stream_channel"]
+        c_data["streamer_name"] = c_data["stream_channel"]
+
+
 @app.get("/api/live")
 def live_status():
     sessions = []
@@ -1089,6 +1145,7 @@ def live_status():
         sess_info = {
             "id": k,
             "url": v["url"],
+            "title": _session_title(v),
             "started": v["started"],
             "running": is_thread_alive or not is_paused,
         }
@@ -1135,27 +1192,24 @@ def live_status():
                         dt = datetime.datetime.fromtimestamp(c_time)
                         c_data["formatted_time"] = dt.strftime("%b %d · %I:%M %p")
 
-                        # Parse streamer identity from metadata or filename
-                        fn = c_data.get("filename") or os.path.basename(meta)
-                        s_url = (c_data.get("stream_url") or "").lower()
-                        if "stableronaldo" in fn.lower() or "stableronaldo" in s_url:
-                            c_data["streamer_name"] = "stableronaldo"
+                        # Which site the stream is on (the channel name comes from the stream lookup)
+                        sid_guess = (c_data.get("stream_id") or "") + " " + (c_data.get("stream_url") or "") + " " + fn
+                        low = sid_guess.lower()
+                        if "twitch" in low:
                             c_data["streamer_platform"] = "twitch"
-                        elif "jynxzi" in fn.lower() or "jynxzi" in s_url:
-                            c_data["streamer_name"] = "jynxzi"
-                            c_data["streamer_platform"] = "twitch"
-                        elif "twitch" in fn.lower() or "twitch.tv" in s_url:
-                            m_tw = re.search(r"twitch_([a-zA-Z0-9_\-]+?)_\d{6}", fn)
-                            c_data["streamer_name"] = m_tw.group(1) if m_tw else "twitch"
-                            c_data["streamer_platform"] = "twitch"
-                        elif "yt_" in fn.lower() or "youtube" in fn.lower() or "youtube.com" in s_url:
-                            m_yt = re.search(r"(?:yt|youtube)_([a-zA-Z0-9_\-]+?)_\d{6}", fn)
-                            c_data["streamer_name"] = m_yt.group(1) if m_yt else "youtube"
+                            m_tw = re.search(r"twitch\.tv/([A-Za-z0-9_]+)", c_data.get("stream_url") or "")
+                            c_data["streamer_name"] = m_tw.group(1) if m_tw else ""
+                        elif "kick" in low:
+                            c_data["streamer_platform"] = "kick"
+                            c_data["streamer_name"] = ""
+                        elif "yt_" in low or "youtu" in low:
                             c_data["streamer_platform"] = "youtube"
+                            c_data["streamer_name"] = ""
                         else:
-                            c_data["streamer_name"] = "stream"
                             c_data["streamer_platform"] = "live"
+                            c_data["streamer_name"] = ""
 
+                        _attach_stream_info(c_data, meta)
                         _enrich_clip_crop(c_data)
                         loaded_clips.append(c_data)
                 except Exception:
@@ -1200,7 +1254,7 @@ def live_start(body: LiveIn):
             if c and (t and t.is_alive() or not getattr(c, "is_paused", False)):
                 return {"id": existing_sid, "existing": True}
 
-    camp = load_campaign(body.campaign_id) if body.campaign_id else None
+    camp = _campaign_or_none(body.campaign_id)
     lc = LiveStreamClipper(
         stream_url=target_url,
         quality=body.quality or "data_saver",
@@ -1860,11 +1914,19 @@ def clip_library():
         except Exception:
             continue
         full = m.get("path") or ""
+        if full and not os.path.isfile(full):
+            # the clips folder was moved or copied: the file sits next to its metadata
+            near = os.path.join(os.path.dirname(mp), os.path.basename(full.replace("\\", "/")))
+            full = near if os.path.isfile(near) else full
         if not full or not os.path.isfile(full) or m.get("status") == "REJECTED":
             continue
-        rel = os.path.relpath(full, ROOT).replace("\\", "/")
+        try:
+            rel = os.path.relpath(full, ROOT).replace("\\", "/")
+        except ValueError:  # another drive on Windows
+            rel = full
+        _attach_stream_info(m, mp)
         sid = m.get("stream_id") or os.path.basename(os.path.dirname(mp))
-        streamer = (m.get("streamer") or streamer_from_url(m.get("stream_url") or "") or "").strip()
+        streamer = (m.get("streamer") or m.get("stream_channel") or streamer_from_url(m.get("stream_url") or "") or "").strip()
         out.append({"path": rel, "name": os.path.basename(full), "title": m.get("hook_title") or "", "job": f"live:{sid}",
                     "kept": m.get("status") == "KEPT", "meta": m.get("platforms") or {},
                     "streamer": streamer,

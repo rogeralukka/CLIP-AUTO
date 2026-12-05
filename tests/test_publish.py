@@ -232,3 +232,19 @@ def test_youtube_private_lock_is_reported(pub, monkeypatch):
     monkeypatch.setitem(sys.modules, "googleapiclient.http", fake)
     r = SO.upload_to_youtube("a1", pub["clip"]("c.mp4"), "t", "d")
     assert r["status"] == SO.UPLOADED_PRIVATE and "audited" in r["note"]
+
+
+def test_leftover_fake_accounts_removed(pub):
+    SO.save_accounts({
+        "acc_fake": {"name": "Kai Cenat Shorts Network", "platforms": {
+            "youtube": {"enabled": True, "handle": "@kaidailyclips"}, "instagram": {"enabled": True, "handle": "@kaireels_daily"}}},
+        "acc_real": {"name": "Speed clips", "platforms": {"youtube": {"enabled": True, "handle": "@speedclips"}}}})
+    SO.save_schedule_queue([{"id": "p1", "account_id": "acc_fake"}, {"id": "p2", "account_id": "acc_real"}])
+    assert set(SO.load_accounts()) == {"acc_real"}
+    assert [p["id"] for p in SO.load_schedule_queue()] == ["p2"]
+
+
+def test_fake_handle_with_real_login_is_kept(pub):
+    SO.save_credentials("acc_x", "tiktok", {"access_token": "t"})
+    SO.save_accounts({"acc_x": {"name": "Kai", "platforms": {"youtube": {"enabled": True, "handle": "@kaidailyclips"}}}})
+    assert "acc_x" in SO.load_accounts()

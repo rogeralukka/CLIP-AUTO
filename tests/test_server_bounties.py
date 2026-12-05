@@ -32,7 +32,7 @@ class TestServerBounties(unittest.TestCase):
         res = self.client.get("/api/bounties")
         self.assertEqual(res.status_code, 200)
         items = res.json()
-        self.assertGreater(len(items), 0)
+        self.assertEqual(items, [])  # nothing made up is listed
 
         # 2. POST /api/bounties
         new_bounty = {

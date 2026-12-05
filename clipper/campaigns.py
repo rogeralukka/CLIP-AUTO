@@ -20,11 +20,12 @@ def load_campaign(yaml_path_or_name: str) -> Dict[str, Any]:
     target_path = yaml_path_or_name
     if not os.path.isfile(target_path):
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        candidate = os.path.join(base_dir, "campaigns", yaml_path_or_name)
-        if not candidate.endswith(".yaml") and not candidate.endswith(".yml"):
-            candidate += ".yaml"
-        if os.path.isfile(candidate):
-            target_path = candidate
+        name = yaml_path_or_name if yaml_path_or_name.endswith((".yaml", ".yml")) else yaml_path_or_name + ".yaml"
+        # save_campaign writes to ./campaigns, so look there first, then next to the code
+        for candidate in (os.path.join("campaigns", name), os.path.join(base_dir, "campaigns", name)):
+            if os.path.isfile(candidate):
+                target_path = candidate
+                break
         else:
             raise FileNotFoundError(f"Campaign file not found: {yaml_path_or_name}")
 

@@ -13,21 +13,22 @@ class TestBounties(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.mkdtemp()
         self.orig_bounties_file = bounties.BOUNTIES_FILE
-        self.orig_camp_dir = "campaigns"
+        # campaigns are saved relative to the working folder: never write into the real one
+        self.orig_cwd = os.getcwd()
+        os.chdir(self.tmp_dir)
 
         bounties.BOUNTIES_FILE = os.path.join(self.tmp_dir, "bounties.json")
         self.test_camp_dir = os.path.join(self.tmp_dir, "campaigns")
         os.makedirs(self.test_camp_dir, exist_ok=True)
 
     def tearDown(self):
+        os.chdir(self.orig_cwd)
         bounties.BOUNTIES_FILE = self.orig_bounties_file
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
     def test_load_and_upsert_bounties(self):
-        # Default seeding
-        blist = bounties.load_bounties()
-        self.assertGreater(len(blist), 0)
-        self.assertTrue(any(b["source"] == "vyro" for b in blist))
+        # nothing made up is added
+        self.assertEqual(bounties.load_bounties(), [])
 
         # Add custom bounty
         custom_bounty = {
@@ -46,7 +47,8 @@ class TestBounties(unittest.TestCase):
         self.assertEqual(loaded["title"], "Custom Kick Streamer Pool")
 
     def test_link_account_and_import_campaign(self):
-        bounties.load_bounties()
+        bounties.upsert_bounty({"id": "discord_adin_ross", "title": "Adin pool", "streamer": "Adin Ross",
+                                "payout_rate": "$1 CPM", "required_hashtags": ["#adinross"]})
         # Link account
         ok = bounties.link_bounty_account("discord_adin_ross", "acc_adin_hub")
         self.assertTrue(ok)

@@ -174,6 +174,13 @@ class LiveStreamClipper:
         os.makedirs(self.output_dir, exist_ok=True)
 
         self.stream_id = get_vod_id(stream_url)
+        # Look up the real stream title + channel now, while the stream is live (Twitch only
+        # answers while live). Runs in the background; clips made later pick it up.
+        try:
+            from . import stream_info
+            stream_info.ensure(self.stream_id, stream_url)
+        except Exception:
+            pass
         self.buffer_dir = os.path.abspath(os.path.join("downloads", "live_buffer", self.stream_id))
         os.makedirs(self.buffer_dir, exist_ok=True)
         self.buffer_file = os.path.join(self.buffer_dir, "live_stream.ts")
@@ -862,7 +869,17 @@ class LiveStreamClipper:
                     # which recording the times refer to (the Studio editor re-cuts from it)
                     "buffer_file": self.buffer_file,
                     "stream_id": self.stream_id,
+                    "stream_url": self.stream_url,
                 }
+                try:
+                    from . import stream_info
+                    si = stream_info.describe(self.stream_id, self.stream_url)
+                    if si.get("stream_title"):
+                        clip_meta["stream_title"] = si["stream_title"]
+                    if si.get("stream_channel"):
+                        clip_meta["streamer"] = si["stream_channel"]
+                except Exception:
+                    pass
 
                 with open(meta_file, "w", encoding="utf-8") as f:
                     json.dump(clip_meta, f, indent=2)

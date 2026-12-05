@@ -61,7 +61,7 @@ async function refresh() {
     if (bClips) bClips.textContent = (vClipsCount + lClipsCount) || "";
 
     const bSched = $("#b-schedule"); if (bSched) bSched.textContent = (qPosts || []).length || "";
-    const bBounties = $("#b-bounties"); if (bBounties && S.bounties) bBounties.textContent = S.bounties.filter(b => b.status === "HOT" && !b.example).length ? "HOT" : "";
+    const bBounties = $("#b-bounties"); if (bBounties && S.bounties) bBounties.textContent = S.bounties.filter(b => b.status === "HOT").length ? "HOT" : "";
     if (S.route === "queue") updateQueueLive();
     if (S.route === "clips") updateClipsLive();
     if (S.route === "schedule" && !document.activeElement.matches("input,textarea,select")) renderSchedule(false);
@@ -663,21 +663,27 @@ function renderClips() {
   if (liveClips.length) {
     const liveMap = {};
     for (const c of liveClips) {
-      const key = c.streamer_name || c.stream_url || "live_stream";
+      // one section per stream (two streams by the same person stay apart)
+      const key = c.stream_id || c.stream_url || c.streamer_name || "live_stream";
       if (!liveMap[key]) {
-        const strName = c.streamer_name || "Live Stream";
+        const channel = c.stream_channel || "";
         liveMap[key] = {
           type: "live",
           id: key,
-          streamer: strName,
-          title: `Live Stream: ${strName.toUpperCase()}`,
+          streamer: channel,
+          title: c.stream_title || (channel ? `${channel} live stream` : "Live stream (title not found yet)"),
+          hasTitle: !!c.stream_title,
           thumbnail: c.path ? poster(c.path, c.created_at) : "",
-          url: c.stream_url || (c.streamer_platform === "twitch" ? `https://twitch.tv/${strName}` : "https://youtube.com"),
+          url: c.stream_url || (c.streamer_platform === "twitch" && c.streamer_name ? `https://twitch.tv/${c.streamer_name}` : ""),
+          platform: c.streamer_platform || "",
           created_at: c.formatted_time || "",
           clips: []
         };
       }
-      liveMap[key].clips.push({ ...c, _sourceType: "live" });
+      const g = liveMap[key];
+      if (!g.streamer && c.stream_channel) g.streamer = c.stream_channel;
+      if (!g.hasTitle && c.stream_title) { g.title = c.stream_title; g.hasTitle = true; }
+      g.clips.push({ ...c, _sourceType: "live" });
     }
     for (const g of Object.values(liveMap)) {
       sources.push(g);
@@ -763,10 +769,13 @@ function renderSourceSectionHtml(source) {
     <div class="source-card ${isLive ? 'is-live' : 'is-vod'}">
       ${thumbHtml}
       <div class="source-info">
-        <a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="${esc(source.title)}">${esc(source.title)}</a>
+        ${source.url
+          ? `<a href="${esc(source.url)}" target="_blank" rel="noopener" class="source-title" title="${esc(source.title)}">${esc(source.title)}</a>`
+          : `<span class="source-title" title="${esc(source.title)}">${esc(source.title)}</span>`}
         <div class="source-meta">
           <span class="chip ${isLive ? 'hot' : 'ac'}">${isLive ? 'Live Stream' : 'Video'}</span>
-          <span class="chip">${platformOf(source.url)}</span>
+          ${isLive && source.streamer ? `<span class="chip">${esc(source.streamer)}</span>` : ''}
+          <span class="chip">${source.url ? platformOf(source.url) : esc(source.platform === "twitch" ? "Twitch" : source.platform === "youtube" ? "YouTube" : "Live")}</span>
           ${source.created_at ? `<span class="muted small mono">${esc(source.created_at)}</span>` : ''}
           <span class="chip ok">${keptCount} kept</span>
           <span class="chip">${source.clips.length} clips</span>
@@ -3435,9 +3444,10 @@ async function handleFiles(files) {
 }
 
 async function renderSchedule(force = true) {
+  PUB.libErr = "";
   const [accounts, queue, lib, info, profiles] = await Promise.all([
     api("/api/social/accounts").catch(() => []), api("/api/social/queue").catch(() => []),
-    api("/api/social/library").catch(() => []), api("/api/social/info").catch(() => ({})), api("/api/social/chrome-profiles").catch(() => [])]);
+    api("/api/social/library").catch(e => { PUB.libErr = errMsg(e); return []; }), api("/api/social/info").catch(() => ({})), api("/api/social/chrome-profiles").catch(() => [])]);
   const sig = JSON.stringify([accounts, queue, lib.length, info.has_client_secret, profiles.length]) + [...PUB.picks].join("|") + PUB.acct + PUB.edit + PUB.adding + PUB.open + PUB.when + PUB.mode;
   if (!force && sig === PUB.sig) return;
   PUB.sig = sig;
@@ -3503,6 +3513,7 @@ async function renderSchedule(force = true) {
 function anyConnected(acc) { return Object.values(acc.connected || {}).some(Boolean); }
 
 function libTiles(lib) {
+  if (!lib.length && PUB.libErr) return `<div class="empty" style="grid-column:1/-1;padding:24px"><b>Couldn't load your clips</b>${esc(PUB.libErr)}</div>`;
   if (!lib.length) return `<div class="empty" style="grid-column:1/-1;padding:24px"><b>No clips yet</b>Render a stream in Studio, or drop files above.</div>`;
   const sorted = lib.slice().sort((a, b) => (a.used - b.used) || (b.kept - a.kept));
   return sorted.map(c => `<label class="lib-tile ${c.used ? "used" : ""} ${PUB.picks.has(c.path) ? "on" : ""}" title="${esc(c.name)}">
@@ -3861,7 +3872,7 @@ async function renderLive(full = true, liveData = null) {
         <div class="row" style="gap:8px;align-items:center">
           <span class="live-status-wrap">${getStatusChip(status, s.running)}</span>
           <span class="chip" style="font-size:10px;background:rgba(255,255,255,0.06);color:var(--tx)" title="Capture Bandwidth Mode">${esc(qualMode.replace('_', ' '))}</span>
-          <b class="ttl" style="max-width:440px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.url)}</b>
+          <b class="ttl" style="max-width:440px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(s.url)}">${esc(s.title || s.url)}</b>
           <span class="muted small">since ${esc(s.started)}</span>
         </div>
         <div class="row live-act-btns" style="gap:8px;align-items:center">
@@ -4477,19 +4488,18 @@ async function renderBounties(force = true) {
   S.campaigns = camps;
 
   const bBounties = $("#b-bounties");
-  if (bBounties) bBounties.textContent = bounties.filter(b => b.status === "HOT" && !b.example).length ? "HOT" : "";
-  const examples = bounties.filter(b => b.example).length;
+  if (bBounties) bBounties.textContent = bounties.filter(b => b.status === "HOT").length ? "HOT" : "";
 
   const f = BOUNTIES.filter;
   let filtered = bounties;
-  if (f === "hot") filtered = bounties.filter(b => b.status === "HOT" && !b.example);
+  if (f === "hot") filtered = bounties.filter(b => b.status === "HOT");
   else if (f === "vyro") filtered = bounties.filter(b => b.source === "vyro");
   else if (f === "whop") filtered = bounties.filter(b => b.source === "whop");
   else if (f === "discord") filtered = bounties.filter(b => b.source === "discord");
   else if (f === "cliptech") filtered = bounties.filter(b => b.source === "cliptech");
   else if (f === "linked") filtered = bounties.filter(b => b.assigned_account_id);
 
-  const totalPool = bounties.filter(b => !b.example).reduce((acc, b) => {
+  const totalPool = bounties.reduce((acc, b) => {
     const m = (b.pool_size || "").match(/\$([\d,]+)/);
     return acc + (m ? parseInt(m[1].replace(/,/g, ""), 10) : 0);
   }, 0);
@@ -4506,11 +4516,6 @@ async function renderBounties(force = true) {
     </div>
   </div>
 
-  ${examples ? `
-  <div class="card small" style="margin-bottom:14px;border-color:var(--line);background:var(--s1)">
-    <b>${examples} of these are examples, not live data.</b>
-    <span class="muted">Their pay rates and pool sizes are made up. Open the real page and check before you clip for one. Edit a card's figures to make it yours, or delete the ones you don't need.</span>
-  </div>` : ""}
 
   ${!accounts.length ? `
   <div class="card" style="border-color:var(--warn);background:rgba(255,180,0,0.06);margin-bottom:16px">
@@ -4538,9 +4543,9 @@ async function renderBounties(force = true) {
     <div class="seg" id="bounty-filters">
       ${[
         ["all", "All Bounties (" + bounties.length + ")"],
-        ["hot", "Hot Pools (" + bounties.filter(b => b.status === "HOT" && !b.example).length + ")"],
-        ["vyro", "Vyro ($2.50–$3.00 CPM)"],
-        ["discord", "Streamer Discords (Kai/Adin/Speed)"],
+        ["hot", "Hot Pools (" + bounties.filter(b => b.status === "HOT").length + ")"],
+        ["vyro", "Vyro"],
+        ["discord", "Streamer Discords"],
         ["whop", "Whop Rewards"],
         ["cliptech", "Clip.tech"],
         ["linked", "My Linked Bounties (" + bounties.filter(b => b.assigned_account_id).length + ")"]
@@ -4612,16 +4617,15 @@ function bountyAddForm(accounts) {
 
 function bountyCardHtml(b, accounts) {
   const linkedAcc = accounts.find(a => a.id === b.assigned_account_id);
-  const isCustom = b.source === "custom" || b.id.startsWith("bounty_");
 
-  return `<div class="bounty-card ${b.status === "HOT" && !b.example ? "hot" : ""} ${b.assigned_account_id ? "linked" : ""}">
+  return `<div class="bounty-card ${b.status === "HOT" ? "hot" : ""} ${b.assigned_account_id ? "linked" : ""}">
     <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:nowrap">
       <div class="row" style="gap:6px;flex-wrap:wrap;min-width:0">
         <span class="chip ${b.source === "discord" ? "acc" : "ok"}">${esc(b.source_name || b.source)}</span>
-        ${b.example ? '<span class="chip" title="Made-up figures. Check the real page.">Example</span>' : b.status === "HOT" ? '<span class="chip warn">HOT</span>' : '<span class="chip ok">Active</span>'}
+        ${b.status === "HOT" ? '<span class="chip warn">HOT</span>' : '<span class="chip ok">Active</span>'}
         ${b.is_imported ? '<span class="chip ac" title="Imported as local campaign preset">Campaign Ready</span>' : ""}
       </div>
-      ${isCustom || b.example ? `<button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>` : ""}
+      <button class="btn sm ghost danger" data-del-bounty="${esc(b.id)}" title="Delete bounty">✕</button>
     </div>
 
     <div>
@@ -4630,8 +4634,8 @@ function bountyCardHtml(b, accounts) {
     </div>
 
     <div>
-      <div class="bounty-payout" ${b.example ? 'style="color:var(--mu)"' : ""}>${esc(b.payout_rate)}</div>
-      <div class="bounty-pool">${b.example ? "Example figures, check the real page" : esc(b.pool_size || "") + (b.budget_remaining ? " · " + esc(b.budget_remaining) : "")}</div>
+      <div class="bounty-payout">${esc(b.payout_rate || "Payout not added")}</div>
+      <div class="bounty-pool">${esc(b.pool_size || "") + (b.budget_remaining ? " · " + esc(b.budget_remaining) : "")}</div>
     </div>
 
     <div class="col" style="gap:6px">
@@ -4694,7 +4698,7 @@ function bindBounties(accounts) {
         streamer: $("#b-streamer").value.trim(),
         source: $("#b-source").value,
         source_name: $("#b-sourcename").value.trim() || $("#b-source").value,
-        payout_rate: $("#b-payout").value.trim() || "$3.00 CPM",
+        payout_rate: $("#b-payout").value.trim(),
         pool_size: $("#b-pool").value.trim(),
         budget_remaining: $("#b-budget").value.trim(),
         status: $("#b-status").value,
