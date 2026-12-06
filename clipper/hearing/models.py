@@ -97,6 +97,9 @@ class Utterance:
     # raw model guess is kept in `emotion`; this says whether it is worth showing
     # (unusual for this speaker AND the voice itself changed)
     emotion_confident: bool = True
+    # Optional per-word alignment records kept in memory for partial sight splits:
+    # [{"s": float, "e": float, "w": str, "spk": str, "lm": str, "lm_conf": str, "raw_lm": Optional[str]}]
+    words: List[Dict[str, Any]] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         d = {

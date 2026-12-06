@@ -62,9 +62,12 @@ def run_sight_pipeline(
         for i in range(len(frame_paths))
     ]
 
+    utt_spans = [(float(u.start), float(u.end)) for u in utterances]
     face_stats = stage_runner(
         "S1: Faces & Mouth",
-        lambda: run_face_analysis(frame_paths, visual_frames),
+        lambda: run_face_analysis(
+            frame_paths, visual_frames, speech_spans=utt_spans, fps=actual_fps,
+        ),
     ) or {}
 
     person_stats = stage_runner(

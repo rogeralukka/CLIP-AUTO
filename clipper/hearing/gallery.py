@@ -366,6 +366,10 @@ def rescore_utterances_against_gallery(
             u.speaker = target_name
             u.live_media = "live"
             u.live_media_confidence = "voice"
+            for wd in getattr(u, "words", None) or []:
+                wd["spk"] = target_name
+                wd["lm"] = "live"
+                wd["lm_conf"] = "voice"
             promoted_direct += 1
 
     # Neighbor rescue: nearest utterance within neighbor_gap_s on either side is target_name
@@ -393,6 +397,10 @@ def rescore_utterances_against_gallery(
                     u.speaker = target_name
                     u.live_media = "live"
                     u.live_media_confidence = "voice"
+                    for wd in getattr(u, "words", None) or []:
+                        wd["spk"] = target_name
+                        wd["lm"] = "live"
+                        wd["lm_conf"] = "voice"
                     promoted_neighbor += 1
                     changed = True
 

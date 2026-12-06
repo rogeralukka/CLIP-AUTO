@@ -7,6 +7,7 @@ Combines TransNetV2 shot transitions with deterministic visual checks:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
 import logging
 import os
@@ -67,50 +68,65 @@ def run_cutscene_and_shots(
     if not frame_paths:
         return {"frames": 0, "shot_cuts": 0, "cutscene_frames": 0, "irl_frames": 0, "gameplay_frames": 0}
 
-    thumbs: List[np.ndarray] = []
-    letterbox_flags: List[bool] = []
-    hud_energies: List[float] = []
-
-    for i, p in enumerate(frame_paths):
+    def _prep_one(item: Tuple[int, str]) -> Tuple[np.ndarray, bool, float]:
+        idx, p = item
         fr = cv2.imread(p)
         if fr is None:
-            thumbs.append(np.zeros((27, 48, 3), dtype=np.float32))
-            letterbox_flags.append(False)
-            hud_energies.append(0.0)
-            continue
-
-        thumbs.append(cv2.resize(fr, (48, 27)).astype(np.float32))
+            return np.zeros((27, 48, 3), dtype=np.float32), False, 0.0
+        th = cv2.resize(fr, (48, 27)).astype(np.float32)
         gray = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
         lb = _is_letterboxed(gray)
-        letterbox_flags.append(lb)
-        fc_box = visual_frames[i].facecam_box if i < len(visual_frames) else None
-        hud_energies.append(_corner_hud_edge_energy(gray, facecam_box=fc_box))
+        fc_box = visual_frames[idx].facecam_box if idx < len(visual_frames) else None
+        return th, lb, _corner_hud_edge_energy(gray, facecam_box=fc_box)
 
-    # 1. TransNetV2 shot transitions over 100-frame windows
+    items = list(enumerate(frame_paths))
+    if len(items) > 16:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            prepped = list(pool.map(_prep_one, items))
+    else:
+        prepped = [_prep_one(it) for it in items]
+
+    thumbs = [p[0] for p in prepped]
+    letterbox_flags = [p[1] for p in prepped]
+    hud_energies = [p[2] for p in prepped]
+
+    # 1. TransNetV2 shot transitions over 100-frame windows (parallel CPU ONNX sessions)
     shot_cuts: List[bool] = [False] * len(frame_paths)
     if os.path.isfile(transnet_path):
         import onnxruntime as ort
+        arr = np.asarray(thumbs, dtype=np.float32)
+        orig_n = len(arr)
+        rem = orig_n % 100
+        if rem:
+            pad = np.zeros((100 - rem, 27, 48, 3), dtype=np.float32)
+            arr = np.concatenate([arr, pad], axis=0)
+        n_chunks = len(arr) // 100
+        n_sess = min(2, max(1, n_chunks // 6))
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 4
-        sess = ort.InferenceSession(transnet_path, sess_options=opts)
-        inp_name = sess.get_inputs()[0].name
+        opts.intra_op_num_threads = 4 if n_sess == 2 else 8
+        sessions = [ort.InferenceSession(transnet_path, sess_options=opts) for _ in range(n_sess)]
+        inp_name = sessions[0].get_inputs()[0].name
         try:
-            arr = np.asarray(thumbs, dtype=np.float32)
-            orig_n = len(arr)
-            rem = orig_n % 100
-            if rem:
-                pad = np.zeros((100 - rem, 27, 48, 3), dtype=np.float32)
-                arr = np.concatenate([arr, pad], axis=0)
-            for b in range(len(arr) // 100):
+            def _run_chunk(b: int):
                 chunk = arr[b * 100:(b + 1) * 100][None, ...]
-                out = sess.run(None, {inp_name: chunk})
-                preds = np.asarray(out[0]).reshape(-1)
+                out = sessions[b % n_sess].run(None, {inp_name: chunk})
+                return b, np.asarray(out[0]).reshape(-1)
+
+            if n_sess > 1:
+                with ThreadPoolExecutor(max_workers=n_sess) as pool:
+                    chunk_outs = list(pool.map(_run_chunk, range(n_chunks)))
+            else:
+                chunk_outs = [_run_chunk(b) for b in range(n_chunks)]
+
+            for b, preds in chunk_outs:
                 for local_i, prob in enumerate(preds):
                     g_i = b * 100 + local_i
                     if g_i < orig_n and float(prob) >= cut_threshold:
                         shot_cuts[g_i] = True
         finally:
-            del sess
+            for s in sessions:
+                del s
+            sessions.clear()
             gc.collect()
 
     # 2. HUD visibility baseline: median corner edge density across non-letterboxed frames

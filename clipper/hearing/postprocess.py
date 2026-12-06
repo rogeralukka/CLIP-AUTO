@@ -59,6 +59,7 @@ def merge_sentences(
             and not prev.text.rstrip().endswith(_END_PUNCT)
             and (u_end - prev.start) <= max_len_s
         ):
+            merged_words = (list(prev.words) + list(u.words)) if (prev.words and u.words) else []
             out[-1] = Utterance(
                 start=prev.start,
                 end=u_end,
@@ -68,6 +69,7 @@ def merge_sentences(
                 live_media_confidence=prev.live_media_confidence,
                 raw_sound_live_media=prev.raw_sound_live_media,
                 language=prev.language,
+                words=merged_words,
             )
         else:
             out.append(Utterance(
@@ -75,6 +77,7 @@ def merge_sentences(
                 live_media=u.live_media, live_media_confidence=u.live_media_confidence,
                 raw_sound_live_media=u.raw_sound_live_media,
                 language=u.language,
+                words=list(u.words) if u.words else [],
             ))
     return out
 

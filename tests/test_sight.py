@@ -87,3 +87,75 @@ def test_pick_streamer_cluster_uses_cluster_face_boxes_dict():
     dets.append((5, (400, 150, 25, 32), 0.80))
     box = _pick_streamer_cluster(dets, frame_w=854, frame_h=480, total_frames=40)
     assert box == (70, 235, 30, 38)
+
+
+def test_facecam_mouth_never_overrides_subtitle_match():
+    """Reproduces 109.0s: mouth is moving, yet game subtitles appeared across frames -> GAME_VOICE [media]."""
+    utts = [
+        Utterance(
+            start=108.95, end=111.39, speaker="UNSURE",
+            text="See you, Brian. Love you, Jason.",
+            live_media="unknown", live_media_confidence="none",
+        ),
+    ]
+    vfs = [
+        VisualFrame(t=109.0, facecam_present=True, mouth_motion=0.33, mouth_moving=True),
+        VisualFrame(t=110.5, facecam_present=True, mouth_motion=0.38, mouth_moving=True),
+    ]
+    ocr_map = {
+        0: ["See you,Brian.", "Love you,Jason."],
+    }
+
+    stats = apply_sight_to_utterances(utts, vfs, ocr_by_utt=ocr_map, streamer_name="SPEED")
+    assert len(utts) == 1
+    assert utts[0].speaker == "GAME_VOICE"
+    assert utts[0].live_media == "media"
+    assert "[media, sight]" in utts[0].format_line()
+    assert stats["by_reason"].get("subtitle_ocr") == 1
+    assert "facecam_mouth" not in stats["by_reason"]
+
+
+def test_partial_subtitle_match_splits_at_word_boundaries():
+    """Reproduces 1165.2s: only subtitle-matched words become GAME_VOICE; unmatched speech keeps audio label."""
+    words_meta = [
+        {"s": 1165.17, "e": 1165.45, "w": "Just", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1165.45, "e": 1165.70, "w": " take", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1165.70, "e": 1165.85, "w": " the", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1165.85, "e": 1166.20, "w": " acid", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1166.30, "e": 1166.55, "w": " It's", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1166.55, "e": 1166.75, "w": " in", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1166.75, "e": 1166.90, "w": " the", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1166.90, "e": 1167.20, "w": " back", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1167.20, "e": 1167.50, "w": " room", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1167.55, "e": 1167.75, "w": " The", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1167.75, "e": 1168.05, "w": " code", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1168.05, "e": 1168.25, "w": " is", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1168.25, "e": 1168.90, "w": " 0420", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+        {"s": 1168.90, "e": 1169.30, "w": " Oh", "spk": "SPEED", "lm": "live", "lm_conf": "voice", "raw_lm": "live"},
+    ]
+    utts = [
+        Utterance(
+            start=1165.17, end=1169.30, speaker="SPEED",
+            text="Just take the acid It's in the back room The code is 0420 Oh",
+            live_media="live", live_media_confidence="voice", words=words_meta,
+        ),
+    ]
+    vfs = [
+        VisualFrame(t=1165.5, facecam_present=True, mouth_moving=True),
+        VisualFrame(t=1167.5, facecam_present=True, mouth_moving=False),
+    ]
+    ocr_map = {
+        0: ["It'sinthebackroom!Thecodeis0420..Ugh."],
+    }
+
+    stats = apply_sight_to_utterances(utts, vfs, ocr_by_utt=ocr_map, streamer_name="SPEED")
+    assert len(utts) == 2
+    assert utts[0].text == "Just take the acid"
+    assert utts[0].speaker == "SPEED"
+    assert utts[0].live_media == "live"
+    assert abs(utts[0].start - 1165.17) < 0.05 and abs(utts[0].end - 1166.20) < 0.05
+
+    assert "It's in the back room The code is 0420" in utts[1].text
+    assert utts[1].speaker == "GAME_VOICE"
+    assert utts[1].live_media == "media"
+    assert stats["by_reason"].get("subtitle_ocr_split") == 1

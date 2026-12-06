@@ -250,22 +250,34 @@ def _align_segment_words(
                     sub = pw[sub_start_idx:wi]
                     u_text = "".join(x[2] for x in sub).strip()
                     if u_text:
+                        w_meta = [
+                            {"s": float(x[0]), "e": float(x[1]), "w": str(x[2]),
+                             "spk": key[0], "lm": key[1], "lm_conf": key[2], "raw_lm": key[3]}
+                            for x in sub
+                        ]
                         out.append(Utterance(
                             start=sub[0][0], end=sub[-1][1],
                             speaker=key[0], text=u_text,
                             live_media=key[1], live_media_confidence=key[2],
                             raw_sound_live_media=key[3], language=language,
+                            words=w_meta,
                         ))
                     sub_start_idx = wi
             sub = pw[sub_start_idx:]
             if sub:
                 u_text = "".join(x[2] for x in sub).strip()
                 if u_text:
+                    w_meta = [
+                        {"s": float(x[0]), "e": float(x[1]), "w": str(x[2]),
+                         "spk": key[0], "lm": key[1], "lm_conf": key[2], "raw_lm": key[3]}
+                        for x in sub
+                    ]
                     out.append(Utterance(
                         start=sub[0][0], end=min(sub[-1][1], sub[0][0] + max_len_s),
                         speaker=key[0], text=u_text,
                         live_media=key[1], live_media_confidence=key[2],
                         raw_sound_live_media=key[3], language=language,
+                        words=w_meta,
                     ))
     return out
 
