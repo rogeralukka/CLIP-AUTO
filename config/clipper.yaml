@@ -31,6 +31,7 @@ sight:
 moments:
   max_clip_length: 360.0        # Hard cap 6 minutes per clip
   max_joined_pieces: 3          # Max 3 disjoint pieces for multi-part setup/payoff joining
+  cut_line: 74.0                # Ranking cut line (0-100) above which clips auto-qualify
 
 audio:
   whisper_model: "large-v3-turbo" # large-v3, large-v3-turbo, distil-large-v3

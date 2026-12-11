@@ -28,7 +28,7 @@ def load_voice_gallery(gallery_dir: str = VOICES_DIR) -> Dict[str, np.ndarray]:
     """Load all enrolled speaker embeddings from data/voices/*.npy"""
     os.makedirs(gallery_dir, exist_ok=True)
     gallery = {}
-    for fname in os.listdir(gallery_dir):
+    for fname in sorted(os.listdir(gallery_dir)):
         if fname.endswith(".npy"):
             name = os.path.splitext(fname)[0]
             try:
@@ -153,7 +153,10 @@ def identify_speakers(
     if "UNSURE" in durations:
         resolved["UNSURE"] = "UNSURE"
 
-    real_speakers = [s for s in sorted(durations.keys(), key=lambda s: durations[s], reverse=True) if s != "UNSURE"]
+    real_speakers = [
+        s for s in sorted(durations.keys(), key=lambda s: (-durations[s], s))
+        if s != "UNSURE"
+    ]
     big_speakers = [s for s in real_speakers if durations[s] >= 10.0]
     small_speakers = [s for s in real_speakers if durations[s] < 10.0]
 
@@ -303,6 +306,7 @@ def rescore_utterances_against_gallery(
     neighbor_gap_s: float = 3.0,
     min_voiced_s: float = 0.8,
     matched_gallery_speakers: Optional[set] = None,
+    audit_target: bool = False,
 ) -> Dict[str, Any]:
     """Re-score each UNSURE and VOICE_* utterance individually against `target_name`.
 
@@ -323,15 +327,21 @@ def rescore_utterances_against_gallery(
     target_emb = gallery[target_name]
     min_samples = int(min_voiced_s * sr)
 
-    sorted_utts = sorted(utterances, key=lambda u: u.start)
+    sorted_utts = sorted(utterances, key=lambda u: (u.start, u.end, u.text))
     scores: Dict[int, float] = {}
     orig_speakers: Dict[int, str] = {i: u.speaker for i, u in enumerate(sorted_utts)}
 
+    # Compute ECAPA similarity against target_name for all utterances >= min_audit_s
+    # (audit scores help downstream music/sight checks detect misattributed lines),
+    # while relabeling promotion still only considers UNSURE and VOICE_* >= min_voiced_s.
+    min_audit_samples = int(min(0.5, min_voiced_s) * sr)
     for i, u in enumerate(sorted_utts):
-        if u.speaker != "UNSURE" and not u.speaker.startswith("VOICE_"):
+        is_ambig = (u.speaker == "UNSURE" or u.speaker.startswith("VOICE_"))
+        if not is_ambig and not audit_target:
             continue
         voiced = _extract_voiced_audio(u.start, u.end, y_voc, sr, speech_spans)
-        if len(voiced) < min_samples:
+        req_samples = min_samples if is_ambig else min_audit_samples
+        if len(voiced) < req_samples:
             continue
         emb = extractor.extract_embedding(voiced)
         if emb is None:
@@ -339,7 +349,10 @@ def rescore_utterances_against_gallery(
         norm = float(np.linalg.norm(emb))
         if norm <= 1e-6:
             continue
-        scores[i] = float(np.dot(emb / norm, target_emb))
+        sim = float(np.dot(emb / norm, target_emb))
+        u.ecapa_score = round(sim, 3)
+        if is_ambig and len(voiced) >= min_samples:
+            scores[i] = sim
 
     # Per-cluster breakdown prior to relabeling (how much of each VOICE_x is actually Speed)
     cluster_stats: Dict[str, Dict[str, Any]] = {}

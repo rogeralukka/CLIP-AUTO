@@ -35,6 +35,11 @@ class Moment:
     why: str
     support_lines: List[Dict[str, Any]] = field(default_factory=list)
     confidence: float = 0.5
+    score: float = 0.0
+    rank: int = 0
+    above_cut: bool = True
+    llm_provider: str = ""
+    llm_model: str = ""
     flags: List[str] = field(default_factory=list)
     hook_title: str = ""
     rendered_path: Optional[str] = None
@@ -42,6 +47,9 @@ class Moment:
     def to_dict(self) -> Dict[str, Any]:
         return {
             "id": self.id,
+            "rank": int(self.rank),
+            "score": round(float(self.score), 2),
+            "above_cut": bool(self.above_cut),
             "event": self.event,
             "type": self.type,
             "pieces": [[round(float(s), 2), round(float(e), 2)] for s, e in self.pieces],
@@ -49,6 +57,8 @@ class Moment:
             "why": self.why,
             "support_lines": self.support_lines,
             "confidence": round(float(self.confidence), 3),
+            "llm_provider": self.llm_provider,
+            "llm_model": self.llm_model,
             "flags": list(self.flags),
             "hook_title": self.hook_title or self.event,
             "rendered_path": self.rendered_path,
@@ -65,6 +75,11 @@ class Moment:
             why=str(d.get("why", "")),
             support_lines=list(d.get("support_lines", [])),
             confidence=float(d.get("confidence", 0.5)),
+            score=float(d.get("score", d.get("confidence", 0.5) * 100.0)),
+            rank=int(d.get("rank", 0)),
+            above_cut=bool(d.get("above_cut", True)),
+            llm_provider=str(d.get("llm_provider", "")),
+            llm_model=str(d.get("llm_model", "")),
             flags=list(d.get("flags", [])),
             hook_title=str(d.get("hook_title") or d.get("event") or ""),
             rendered_path=d.get("rendered_path"),
@@ -73,8 +88,11 @@ class Moment:
     def format_text(self) -> str:
         piece_str = " + ".join(f"{format_moment_ts(s)}-{format_moment_ts(e)}" for s, e in self.pieces)
         flag_str = f"  [{', '.join(self.flags)}]" if self.flags else ""
+        cut_tag = "KEEP" if self.above_cut else "BELOW_CUT"
+        llm_tag = f" | llm={self.llm_provider}:{self.llm_model}" if self.llm_model else ""
         lines = [
-            f"[{self.id}] ({self.type}, conf={self.confidence:.2f}, len={self.total_length:.1f}s){flag_str}",
+            f"[#{self.rank or '-'} {self.id}] ({self.type}, score={self.score:.1f} {cut_tag}, conf={self.confidence:.2f}, len={self.total_length:.1f}s{llm_tag}){flag_str}",
+            f"  Hook  : {self.hook_title or self.event}",
             f"  Event : {self.event}",
             f"  Time  : {piece_str}",
             f"  Why   : {self.why}",

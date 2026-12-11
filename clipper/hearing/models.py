@@ -100,6 +100,9 @@ class Utterance:
     # Optional per-word alignment records kept in memory for partial sight splits:
     # [{"s": float, "e": float, "w": str, "spk": str, "lm": str, "lm_conf": str, "raw_lm": Optional[str]}]
     words: List[Dict[str, Any]] = field(default_factory=list, repr=False)
+    ecapa_score: Optional[float] = None
+    music_prob: Optional[float] = None
+    stem_snr_db: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -127,6 +130,8 @@ class Utterance:
             d["sight_evidence"] = self.sight_evidence
         if self.music_context:
             d["music_context"] = self.music_context
+        if self.ecapa_score is not None:
+            d["ecapa_score"] = round(float(self.ecapa_score), 3)
         return d
 
     def format_line(self) -> str:

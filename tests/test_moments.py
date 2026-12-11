@@ -149,5 +149,89 @@ def test_make_hook_title_never_leaves_dangling_tail():
     assert not h1.endswith(("during", "a", "and", "to", "in", "of"))
     assert "flirt" in h1
 
-    h2 = _make_hook_title("Long sentence about something chaotic.", raw_hook="Speed gets ambushed at the crash")
+    h2 = _make_hook_title("Speed investigates a plane crash and gets ambushed by armed guards.", raw_hook="Speed gets ambushed at the crash")
     assert h2 == "Speed gets ambushed at the crash"
+
+    # Generic clickbait hook must be rejected in favor of literal event
+    h3 = _make_hook_title(
+        "Speed watches a dead chameleon get hit in the road.",
+        raw_hook="We Found Something Crazy!",
+    )
+    assert "Crazy" not in h3
+    assert "chameleon" in h3.lower()
+
+
+def test_sight_action_window_and_moment_ranking(tmp_path, monkeypatch):
+    p = _write_sample_script(tmp_path / "hearing.jsonl")
+    # Add sibling sight.jsonl with non-verbal shot-cut + people spike at 65-75s
+    sight_rows = [
+        {"t": 62.0, "people_count": 1, "is_shot_cut": True, "is_cutscene": False},
+        {"t": 64.0, "people_count": 5, "is_shot_cut": True, "is_cutscene": False},
+        {"t": 66.0, "people_count": 6, "is_shot_cut": True, "is_cutscene": False},
+    ]
+    with open(tmp_path / "sight.jsonl", "w", encoding="utf-8") as fs:
+        for r in sight_rows:
+            fs.write(json.dumps(r) + "\n")
+
+    tl = load_script_timeline(str(p))
+    assert len(tl.sight_frames) == 3
+    win_txt = format_script_window(tl.utterances, tl.scenes, tl.events, 0.0, 100.0, sight_frames=tl.sight_frames)
+    assert "[VISUAL ACTION" in win_txt
+    assert "shot_cuts" in win_txt
+
+    canned = json.dumps({
+        "moments": [
+            {
+                "keep": True, "has_payoff": True,
+                "event": "Speed gets his fries stolen by a beggar NPC.",
+                "hook_title": "Speed gets his fries stolen",
+                "type": "funny", "pieces": [[12.0, 44.5]],
+                "why": "Full setup and payoff.", "support_lines": [12.0, 40.0], "confidence": 0.90,
+            },
+            {
+                "keep": True, "has_payoff": True,
+                "event": "Guards chase the crew onto the plane runway.",
+                "hook_title": "Guards ambush crew at plane",
+                "type": "shocking", "pieces": [[61.0, 72.0]],
+                "why": "High-action escape.", "confidence": 0.78,
+            },
+        ]
+    })
+    monkeypatch.setattr("clipper.moments.judge.call_llm_cascade", lambda *a, **kw: canned)
+    moments = judge_script_moments(tl, cut_line=70.0)
+    assert len(moments) == 2
+    assert moments[0].rank == 1 and moments[1].rank == 2
+    assert moments[0].score > moments[1].score
+    assert moments[0].above_cut is True
+
+
+def test_judge_splits_provider_model_and_penalizes_incomplete_payoff(tmp_path, monkeypatch):
+    from clipper.moments.judge import LAST_JUDGE_STATS, _make_hook_title
+
+    p = _write_sample_script(tmp_path / "hearing.jsonl")
+    tl = load_script_timeline(str(p))
+
+    h = _make_hook_title("Speed laughs at a bizarre in-game glitch.", max_words=6)
+    assert not h.endswith("in-game")
+
+    canned = json.dumps({
+        "moments": [
+            {
+                "keep": True, "has_payoff": False,
+                "event": "Speed tries showering naked in-game while confused.",
+                "hook_title": "Speed showers naked in-game",
+                "type": "weird_game_moment", "pieces": [[12.0, 44.5]],
+                "why": "Weird mechanic without payoff.", "support_lines": [12.0], "confidence": 0.85,
+            }
+        ]
+    })
+    monkeypatch.setattr("clipper.moments.judge.call_llm_cascade", lambda *a, **kw: canned)
+    monkeypatch.setattr("clipper.moments.judge.get_last_call_meta", lambda: {"provider": "groq:llama-3.3-70b", "total_tokens": 500})
+
+    moments = judge_script_moments(tl)
+    assert len(moments) == 1
+    assert "incomplete_payoff" in moments[0].flags
+    assert moments[0].llm_provider == "groq"
+    assert moments[0].llm_model == "llama-3.3-70b"
+    assert LAST_JUDGE_STATS["providers"] == {"groq": 1}
+    assert LAST_JUDGE_STATS["models"] == {"llama-3.3-70b": 1}

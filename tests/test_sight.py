@@ -159,3 +159,60 @@ def test_partial_subtitle_match_splits_at_word_boundaries():
     assert utts[1].speaker == "GAME_VOICE"
     assert utts[1].live_media == "media"
     assert stats["by_reason"].get("subtitle_ocr_split") == 1
+
+
+def test_songs_radio_and_quiet_facecam_guard():
+    from clipper.hearing.media_classifier import classify_songs_and_radio
+    from clipper.hearing.models import SoundEvent
+    from clipper.moments.render import build_relative_caption_words
+    from clipper.moments.models import Moment
+
+    utts = [
+        Utterance(417.7, 419.5, "SPEED", "Let me see you do your dance, let me see you twirl.", live_media="live", ecapa_score=0.10),
+        Utterance(462.0, 463.3, "VOICE_G", "We on Vice City Rap Radio.", live_media="unknown", ecapa_score=0.12),
+        Utterance(618.1, 618.9, "UNSURE", "Suppose we're done.", live_media="unknown", ecapa_score=-0.10),
+        Utterance(620.3, 621.7, "SPEED", "Bro, is she from Germany?", live_media="live", ecapa_score=0.42),
+    ]
+    evs = [
+        SoundEvent(417.0, 420.0, "music", 0.89),
+        SoundEvent(461.0, 464.0, "music", 0.84),
+    ]
+    sr = 16000
+    y_voc = 0.05 * np.ones(470 * sr, dtype=np.float32)
+    y_nov = 0.04 * np.ones(470 * sr, dtype=np.float32)
+    classify_songs_and_radio(utts, evs, y_voc, y_nov, sr=sr, target_streamer="SPEED")
+    assert utts[0].speaker == "SONG"
+    assert utts[1].speaker == "RADIO"
+
+    vfs = [
+        VisualFrame(t=418.5, facecam_present=True, mouth_moving=False, mouth_motion=0.10),
+        VisualFrame(t=618.0, facecam_present=True, mouth_moving=True, mouth_motion=0.40),
+        VisualFrame(t=621.0, facecam_present=True, mouth_moving=True, mouth_motion=0.50),
+    ]
+    apply_sight_to_utterances(utts, vfs, ocr_by_utt={}, streamer_name="SPEED")
+    # 618.1s must NOT flip UNSURE -> SPEED when ECAPA says -0.10
+    assert utts[2].speaker == "UNSURE"
+    assert utts[3].speaker == "SPEED"
+
+    # SONG & RADIO must be kept out of rendered captions
+    m = Moment("m1", "Speed reacts to song", "funny", [(417.0, 622.0)], 205.0, "test")
+    cap_words = build_relative_caption_words(m, [u.to_dict() for u in utts])
+    joined = " ".join(w[2] for w in cap_words)
+    assert "twirl" not in joined and "Radio" not in joined
+    assert "Germany?" in joined
+
+    # Dramatic boss-fight / excited chanting over music must NOT become SONG:
+    # clear Speed mic (ecapa >= 0.38, decent SNR) & clean game dialogue stay SPEED / GAME_VOICE
+    y_voc_boss = 0.08 * np.ones(60 * sr, dtype=np.float32)
+    y_nov_boss = 0.04 * np.ones(60 * sr, dtype=np.float32)  # ~+6 dB SNR
+    boss_utts = [
+        Utterance(10.0, 14.0, "SPEED", "Skip this, skip this, skip this, skip this, skip this!", live_media="live", ecapa_score=0.45),
+        Utterance(20.0, 24.0, "GAME_VOICE_1", "What the hell? Oh my god, no!", live_media="media", ecapa_score=0.05),
+    ]
+    boss_evs = [
+        SoundEvent(9.5, 14.5, "music", 0.85),
+        SoundEvent(19.5, 24.5, "music", 0.78),
+    ]
+    classify_songs_and_radio(boss_utts, boss_evs, y_voc_boss, y_nov_boss, sr=sr, target_streamer="SPEED")
+    assert boss_utts[0].speaker == "SPEED"
+    assert boss_utts[1].speaker == "GAME_VOICE_1"

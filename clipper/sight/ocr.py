@@ -273,10 +273,16 @@ def run_subtitle_ocr(
         dur = max(e_t - s_t, 0.0)
         if dur < 1.2:
             sample_ts = [(s_t + e_t) * 0.5]
-        elif dur <= 4.5:
-            sample_ts = [s_t + 0.35, e_t - 0.35]
         else:
-            sample_ts = [s_t + 0.35, (s_t + e_t) * 0.5, e_t - 0.35]
+            # Sample every <=0.95s across the utterance so mid-utterance subtitle switches
+            # (e.g. 7s turns) are never skipped; consecutive unchanged bands still skip RapidOCR.
+            sample_ts = []
+            cur_t = s_t + 0.35
+            while cur_t < e_t - 0.25:
+                sample_ts.append(cur_t)
+                cur_t += 0.95
+            if not sample_ts or (e_t - 0.35 - sample_ts[-1]) >= 0.45:
+                sample_ts.append(max(s_t + 0.2, e_t - 0.35))
 
         f_idxs: List[int] = []
         for ts in sample_ts:

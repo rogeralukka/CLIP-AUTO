@@ -81,3 +81,13 @@ def test_light_mode_skips_stems_and_emotion(stubbed):
     out = HP.run_hearing_pipeline(str(wav), output_dir=str(tmp / "o2"), mode="light")
     assert "H1" not in order and "H7" not in order
     assert out["stage_vram"]["H1: Demucs Stems"] == {"skipped": True}
+
+
+def test_same_audio_is_deterministic_across_two_runs(stubbed):
+    wav, tmp, _ = stubbed
+    r1 = HP.run_hearing_pipeline(str(wav), output_dir=str(tmp / "run1"), mode="heavy")
+    r2 = HP.run_hearing_pipeline(str(wav), output_dir=str(tmp / "run2"), mode="heavy")
+    assert r1["num_utterances"] == r2["num_utterances"]
+    u1 = [json.loads(l) for l in open(r1["jsonl_path"]) if json.loads(l).get("type") == "utterance"]
+    u2 = [json.loads(l) for l in open(r2["jsonl_path"]) if json.loads(l).get("type") == "utterance"]
+    assert u1 == u2

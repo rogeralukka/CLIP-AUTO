@@ -31,20 +31,25 @@ def run_moments_pipeline(
     preferred_model: Optional[str] = None,
     video_path: Optional[str] = None,
     render: bool = False,
+    render_top: Optional[int] = None,
     use_cpu: bool = False,
+    cut_line: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Load merged timeline script, extract & judge moments, write files, and optionally render."""
+    """Load merged timeline script, extract & rank moments, write files, and optionally render."""
     t0 = time.perf_counter()
     if output_dir is None:
         output_dir = os.path.dirname(os.path.abspath(script_jsonl))
     os.makedirs(output_dir, exist_ok=True)
 
     timeline = load_script_timeline(script_jsonl, start_s=start_s, end_s=end_s)
-    moments: List[Moment] = judge_script_moments(timeline, preferred_model=preferred_model)
+    moments: List[Moment] = judge_script_moments(
+        timeline, preferred_model=preferred_model, cut_line=cut_line,
+    )
 
     if render and video_path and os.path.isfile(video_path):
         clips_dir = os.path.join(output_dir, "rendered_clips")
-        for m in moments:
+        targets = moments[:render_top] if (render_top and render_top > 0) else moments
+        for m in targets:
             render_moment_clip(m, video_path, timeline.utterances, clips_dir, use_cpu=use_cpu)
 
     jsonl_out = os.path.join(output_dir, "moments.jsonl")
@@ -110,6 +115,8 @@ def main() -> int:
     ap.add_argument("--model", default=None, help="Preferred LLM model")
     ap.add_argument("--video", default=None, help="Source video for rendering")
     ap.add_argument("--render", action="store_true", help="Render kept moments with cutter/captions")
+    ap.add_argument("--render-top", type=int, default=None, help="Only render top N ranked moments")
+    ap.add_argument("--cut-line", type=float, default=None, help="Override moments.cut_line score cutoff")
     ap.add_argument("--cpu", action="store_true", help="Use CPU x264 encoding instead of NVENC when rendering")
     args = ap.parse_args()
 
@@ -121,7 +128,9 @@ def main() -> int:
         preferred_model=args.model,
         video_path=args.video,
         render=args.render,
+        render_top=args.render_top,
         use_cpu=args.cpu,
+        cut_line=args.cut_line,
     )
 
     print("=" * 80)

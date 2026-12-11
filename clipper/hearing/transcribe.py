@@ -303,6 +303,11 @@ def transcribe_and_align(
     """
     logger.info(f"Loading faster-whisper ({model_size}) on {device} ({compute_type})...")
     from faster_whisper import WhisperModel
+    try:
+        import ctranslate2
+        ctranslate2.set_random_seed(0)
+    except Exception:
+        pass
 
     if hotwords is None:
         try:
@@ -319,6 +324,7 @@ def transcribe_and_align(
     try:
         kwargs = {
             "beam_size": 1,
+            "condition_on_previous_text": False,
             "word_timestamps": True,
             "vad_filter": True,
         }

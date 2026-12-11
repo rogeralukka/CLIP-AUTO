@@ -107,6 +107,9 @@ def build_relative_caption_words(
     for ps, pe in moment.pieces:
         p_dur = max(0.0, pe - ps)
         for u in utterances:
+            spk_up = str(u.get("speaker", "") or "").upper()
+            if spk_up in ("SONG", "RADIO") or spk_up.startswith(("SONG_", "RADIO_")):
+                continue
             us = float(u.get("start", 0.0))
             ue = float(u.get("end", us))
             if ue <= ps or us >= pe:

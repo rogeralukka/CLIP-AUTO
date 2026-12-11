@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from clipper.hearing.models import format_timestamp
@@ -20,6 +21,7 @@ class ScriptTimeline:
     utterances: List[Dict[str, Any]]
     scenes: List[Dict[str, Any]]
     events: List[Dict[str, Any]]
+    sight_frames: List[Dict[str, Any]] = field(default_factory=list)
     start_offset_s: float = 0.0
     end_offset_s: Optional[float] = None
 
@@ -29,10 +31,11 @@ def load_script_timeline(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
 ) -> ScriptTimeline:
-    """Load utterances, scenes, and notable events from `hearing.jsonl` (optionally sliced)."""
+    """Load utterances, scenes, events, and optional sibling `sight.jsonl` from script dir."""
     utterances: List[Dict[str, Any]] = []
     scenes: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
+    sight_frames: List[Dict[str, Any]] = []
 
     with open(jsonl_path, "r", encoding="utf-8") as f:
         for line in f:
@@ -54,6 +57,22 @@ def load_script_timeline(
             elif rtype == "event":
                 events.append(obj)
 
+    sight_path = os.path.join(os.path.dirname(os.path.abspath(jsonl_path)), "sight.jsonl")
+    if os.path.isfile(sight_path):
+        with open(sight_path, "r", encoding="utf-8") as fs:
+            for line in fs:
+                line = line.strip()
+                if not line:
+                    continue
+                vf = json.loads(line)
+                vt = float(vf.get("t", 0.0))
+                if start_s is not None and vt < start_s:
+                    continue
+                if end_s is not None and vt > end_s:
+                    continue
+                sight_frames.append(vf)
+        sight_frames.sort(key=lambda x: float(x.get("t", 0.0)))
+
     utterances.sort(key=lambda u: float(u.get("start", 0.0)))
     scenes.sort(key=lambda s: float(s.get("start", 0.0)))
     events.sort(key=lambda e: float(e.get("start", 0.0)))
@@ -62,9 +81,77 @@ def load_script_timeline(
         utterances=utterances,
         scenes=scenes,
         events=events,
+        sight_frames=sight_frames,
         start_offset_s=start_s or 0.0,
         end_offset_s=end_s,
     )
+
+
+def _summarize_sight_action_buckets(
+    sight_frames: List[Dict[str, Any]],
+    events: List[Dict[str, Any]],
+    utterances: List[Dict[str, Any]],
+    win_start: float,
+    win_end: float,
+    bucket_s: float = 10.0,
+) -> List[Tuple[float, int, str]]:
+    """Summarize 10s visual action bursts (shot-cut spikes, people spikes, cutscenes, low-speech action)."""
+    if not sight_frames and not events:
+        return []
+
+    out: List[Tuple[float, int, str]] = []
+    cur = win_start
+    prev_ppl: Optional[int] = None
+
+    while cur < win_end:
+        b_end = min(win_end, cur + bucket_s)
+        bfs = [vf for vf in sight_frames if cur <= float(vf.get("t", 0.0)) < b_end]
+        evs = [
+            ev for ev in events
+            if float(ev.get("end", 0.0)) >= cur
+            and float(ev.get("start", 0.0)) <= b_end
+            and float(ev.get("prob", 0.0)) >= 0.30
+            and any(k in str(ev.get("event", "")).lower() for k in NOTABLE_SOUND_EVENTS)
+        ]
+        utts_in = [u for u in utterances if float(u.get("end", 0.0)) >= cur and float(u.get("start", 0.0)) <= b_end]
+        speech_s = sum(max(0.0, min(b_end, float(u.get("end", 0.0))) - max(cur, float(u.get("start", 0.0)))) for u in utts_in)
+
+        cuts = sum(1 for vf in bfs if vf.get("is_shot_cut"))
+        cutscene_f = sum(1 for vf in bfs if vf.get("is_cutscene"))
+        max_ppl = max((int(vf.get("people_count", 0)) for vf in bfs), default=0)
+        ppl_jump = (max_ppl - prev_ppl) if prev_ppl is not None else 0
+        if bfs:
+            prev_ppl = max_ppl
+
+        ev_tags = []
+        seen_t = set()
+        for ev in sorted(evs, key=lambda x: -float(x.get("prob", 0.0))):
+            tg = str(ev.get("event", ""))
+            if tg and tg not in seen_t:
+                seen_t.add(tg)
+                ev_tags.append(f"{tg}({float(ev.get('prob', 0.0)):.2f})")
+
+        notable = (
+            cuts >= 2
+            or cutscene_f >= max(2, len(bfs) // 2)
+            or ppl_jump >= 3
+            or (speech_s < 2.5 and bool(ev_tags))
+        )
+        if notable and (bfs or ev_tags):
+            parts = []
+            if cuts >= 2:
+                parts.append(f"{cuts} shot_cuts")
+            if cutscene_f >= max(2, len(bfs) // 2) and bfs:
+                parts.append("cutscene")
+            if ppl_jump >= 3 or max_ppl >= 5:
+                parts.append(f"people={max_ppl}" + (f" (+{ppl_jump})" if ppl_jump >= 3 else ""))
+            if ev_tags:
+                parts.append(f"audio={'+'.join(ev_tags[:3])}")
+            if speech_s < 2.5:
+                parts.append("low_speech_action")
+            out.append((cur, 0, f"[VISUAL ACTION {cur:.1f}-{b_end:.1f}] {', '.join(parts)}"))
+        cur = b_end
+    return out
 
 
 def format_script_window(
@@ -73,6 +160,7 @@ def format_script_window(
     events: List[Dict[str, Any]],
     win_start: float,
     win_end: float,
+    sight_frames: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Render a window of the merged script (scenes + utterances + visual cues + key events)."""
     lines: List[str] = []
@@ -107,6 +195,11 @@ def format_script_window(
             sc_s, 0,
             f"SCENE [{sc_s:.1f}-{sc_e:.1f}] ({stype}{ppl_str}{cuts_str}): {sc.get('summary', '')}{mood}"
         ))
+
+    # Inject 10s visual/audio action summaries so non-verbal sequences (heists, stunts, cutscenes) stand out
+    items.extend(_summarize_sight_action_buckets(
+        sight_frames or [], events, win_utts, win_start, win_end,
+    ))
 
     for u in win_utts:
         us = float(u.get("start", 0.0))

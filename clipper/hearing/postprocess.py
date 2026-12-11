@@ -40,7 +40,7 @@ def merge_sentences(
 ) -> List[Utterance]:
     """Join chopped pieces of one sentence. Returns a new list (inputs untouched)."""
     out: List[Utterance] = []
-    for u in sorted(utterances, key=lambda x: x.start):
+    for u in sorted(utterances, key=lambda x: (x.start, x.end, x.text)):
         # Safety cap: never allow an input utterance longer than max_len_s
         u_end = min(u.end, u.start + max_len_s) if (u.end - u.start) > max_len_s else u.end
         prev = out[-1] if out else None
@@ -60,6 +60,14 @@ def merge_sentences(
             and (u_end - prev.start) <= max_len_s
         ):
             merged_words = (list(prev.words) + list(u.words)) if (prev.words and u.words) else []
+            p_ec = prev.ecapa_score
+            u_ec = u.ecapa_score
+            if p_ec is not None and u_ec is not None:
+                dp = max(0.1, prev.end - prev.start)
+                du = max(0.1, u_end - u.start)
+                merged_ec = round((p_ec * dp + u_ec * du) / (dp + du), 3)
+            else:
+                merged_ec = p_ec if p_ec is not None else u_ec
             out[-1] = Utterance(
                 start=prev.start,
                 end=u_end,
@@ -70,6 +78,7 @@ def merge_sentences(
                 raw_sound_live_media=prev.raw_sound_live_media,
                 language=prev.language,
                 words=merged_words,
+                ecapa_score=merged_ec,
             )
         else:
             out.append(Utterance(
@@ -78,6 +87,7 @@ def merge_sentences(
                 raw_sound_live_media=u.raw_sound_live_media,
                 language=u.language,
                 words=list(u.words) if u.words else [],
+                ecapa_score=u.ecapa_score,
             ))
     return out
 

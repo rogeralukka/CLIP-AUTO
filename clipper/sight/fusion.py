@@ -95,11 +95,56 @@ def _apply_non_subtitle_rules(
 
     mouth_moving = any(vf.mouth_moving for vf in sub_vf)
     peak_mouth = max((vf.mouth_motion for vf in sub_vf), default=0.0)
+    cam_present_cnt = sum(1 for vf in sub_vf if vf.facecam_present)
+    cam_visible = cam_present_cnt >= max(1, int(np.ceil(len(sub_vf) * 0.5)))
     is_cutscene = sum(1 for vf in sub_vf if vf.is_cutscene) > (len(sub_vf) * 0.5)
+    ecapa_sc = getattr(u, "ecapa_score", None)
+    music_p = float(getattr(u, "music_prob", 0.0) or 0.0)
 
     old_spk = u.speaker
     old_lm = u.live_media
     old_conf = u.live_media_confidence
+
+    # Already classified SONG / RADIO: upgrade confidence when facecam mouth is clearly still
+    if u.speaker in ("SONG", "RADIO") and cam_visible and not mouth_moving:
+        u.live_media = "media"
+        u.live_media_confidence = "sight"
+        u.sight_evidence = f"facecam_quiet+{u.speaker.lower()} (mot={peak_mouth:.2f})"
+        changes.append(SightChange(
+            start=u.start, end=u.end, text=u.text,
+            old_speaker=old_spk, old_live_media=old_lm,
+            new_speaker=u.speaker, new_live_media=u.live_media,
+            reason="facecam_quiet_media", sight_detail=u.sight_evidence,
+        ))
+        return
+
+    # Negative facecam evidence against SPEED when facecam IS visible, mouth NOT moving,
+    # and voice identity is weak/absent.
+    if u.speaker == streamer_name and cam_visible and not mouth_moving:
+        if music_p >= 0.45 and (ecapa_sc is None or ecapa_sc < 0.42):
+            u.speaker = "SONG"
+            u.live_media = "media"
+            u.live_media_confidence = "sight"
+            u.sight_evidence = f"facecam_quiet+music (mot={peak_mouth:.2f}, music={music_p:.2f})"
+            changes.append(SightChange(
+                start=u.start, end=u.end, text=u.text,
+                old_speaker=old_spk, old_live_media=old_lm,
+                new_speaker=u.speaker, new_live_media=u.live_media,
+                reason="facecam_quiet_song", sight_detail=u.sight_evidence,
+            ))
+            return
+        if ecapa_sc is not None and ecapa_sc < 0.28:
+            u.speaker = "GAME_VOICE" if is_cutscene else "UNSURE"
+            u.live_media = "media" if is_cutscene else "unknown"
+            u.live_media_confidence = "sight"
+            u.sight_evidence = f"facecam_quiet (mot={peak_mouth:.2f}, ecapa={ecapa_sc:.2f})"
+            changes.append(SightChange(
+                start=u.start, end=u.end, text=u.text,
+                old_speaker=old_spk, old_live_media=old_lm,
+                new_speaker=u.speaker, new_live_media=u.live_media,
+                reason="facecam_quiet", sight_detail=u.sight_evidence,
+            ))
+            return
 
     if is_cutscene and not mouth_moving and (
         u.speaker == "UNSURE" or u.speaker.startswith("VOICE_") or u.speaker.startswith("GAME_VOICE")
@@ -117,6 +162,11 @@ def _apply_non_subtitle_rules(
                 reason="cutscene", sight_detail="cutscene (HUD hidden/letterbox) & facecam mouth quiet",
             ))
     elif mouth_moving and u.speaker == "UNSURE":
+        # Guard against short NPC lines coinciding with a single silent smirk frame
+        if ecapa_sc is not None and ecapa_sc < 0.15:
+            return
+        if music_p >= 0.65 and (ecapa_sc is None or ecapa_sc < 0.30):
+            return
         u.speaker = streamer_name
         u.live_media = "live"
         u.live_media_confidence = "sight"
@@ -169,7 +219,7 @@ def apply_sight_to_utterances(
             u.live_media = "media"
             u.live_media_confidence = "sight"
             u.sight_evidence = f"subtitle_ocr ({best_sc:.2f}): {best_txt}"
-            if u.speaker in (streamer_name, "UNSURE"):
+            if u.speaker in (streamer_name, "UNSURE", "SONG", "RADIO"):
                 u.speaker = "GAME_VOICE"
             if (u.speaker, u.live_media, u.live_media_confidence) != (old_spk, old_lm, old_conf):
                 changes.append(SightChange(
@@ -214,7 +264,7 @@ def apply_sight_to_utterances(
                 continue
             if is_m:
                 dom_spk = Counter(t["spk"] for t in seg_toks).most_common(1)[0][0]
-                new_spk = "GAME_VOICE" if dom_spk in (streamer_name, "UNSURE") else dom_spk
+                new_spk = "GAME_VOICE" if dom_spk in (streamer_name, "UNSURE", "SONG", "RADIO") else dom_spk
                 child = _clone_sub_utterance(
                     u, seg_toks,
                     force_speaker=new_spk,

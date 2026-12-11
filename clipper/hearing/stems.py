@@ -39,6 +39,14 @@ def separate_stems(
         logger.info(f"Using cached stems from {output_dir}")
         return vocals_path, no_vocals_path
 
+    try:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    except Exception:
+        pass
+
     logger.info(f"Loading Demucs htdemucs on {device}...")
     from demucs.pretrained import get_model
     from demucs.apply import apply_model
@@ -74,7 +82,7 @@ def separate_stems(
                 
                 # apply_model returns tensor of shape (batch, sources, channels, time)
                 # htdemucs sources: 0=drums, 1=bass, 2=other, 3=vocals
-                sources = apply_model(model, chunk_tensor, device=device, split=True, overlap=0.25)
+                sources = apply_model(model, chunk_tensor, device=device, split=True, overlap=0.25, shifts=0)
                 
                 # Vocals: index 3
                 voc = sources[0, 3].cpu().numpy()

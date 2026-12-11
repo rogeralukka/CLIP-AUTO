@@ -12,6 +12,7 @@ import os
 import gc
 import json
 import time
+import random
 import logging
 import subprocess
 from pathlib import Path
@@ -28,7 +29,7 @@ from .tagger import tag_audio_events
 from .music import classify_music_moods
 from .diarization import diarize_audio, ECAPAEfficiencyExtractor, assign_short_spans_to_neighbors
 from .gallery import identify_speakers, rescore_utterances_against_gallery, load_voice_gallery
-from .media_classifier import classify_live_vs_media
+from .media_classifier import classify_live_vs_media, classify_songs_and_radio
 from .transcribe import transcribe_and_align
 from .emotion import extract_utterance_emotions
 from .prosody import analyse as analyse_prosody
@@ -151,6 +152,18 @@ def run_hearing_pipeline(
     `config_diarizer`: "auto" uses pyannote when HF_TOKEN is set, else ECAPA.
     """
     start_time_wall = time.perf_counter()
+    random.seed(0)
+    np.random.seed(0)
+    torch.manual_seed(0)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(0)
+    try:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    except Exception:
+        pass
     _clear_gpu()
 
     # Determine video id
@@ -247,7 +260,7 @@ def run_hearing_pipeline(
         extractor = ECAPAEfficiencyExtractor()
         speaker_embeddings: Dict[str, np.ndarray] = {}
         try:
-            for spk in set(t.speaker for t in turns):
+            for spk in sorted(set(t.speaker for t in turns)):
                 if spk == "UNSURE":
                     continue
                 # Mean of all >=1.5s spans (fallback to >=0.3s if none >=1.5s)
@@ -322,6 +335,7 @@ def run_hearing_pipeline(
                     speech_spans=speech_spans,
                     target_name=target_streamer,
                     matched_gallery_speakers=matched_gallery,
+                    audit_target=True,
                 )
             finally:
                 del extractor
@@ -333,6 +347,16 @@ def run_hearing_pipeline(
     # Join chopped mid-sentence pieces (including UNSURE continuations within 3s)
     utterances = merge_sentences(utterances, max_gap_s=3.0, join_unsure=True)
     logger.info(f"Sentence merge: {n_raw} Whisper pieces -> {len(utterances)} utterances")
+
+    # Identify background songs / radio broadcasts using H2 music/singing tags + stem SNR + ECAPA
+    classify_songs_and_radio(
+        utterances=utterances,
+        sound_events=sound_events or [],
+        y_voc=y_voc if have_stems else None,
+        y_no_voc=y_no_voc if have_stems else None,
+        sr=16000,
+        target_streamer=target_streamer,
+    )
 
     # 9. H7 Speech Emotion (emotion2vec+ base)
     stage("H7: Speech Emotion", lambda: extract_utterance_emotions(vocals_wav, utterances),
@@ -469,7 +493,7 @@ def run_hearing_pipeline(
         "realtime_factor": round(total_audio_duration_s / max(total_wall_time, 0.001), 2),
         "diarizer_used": diarizer_used,
         "num_speakers": len(set(t.speaker for t in turns)),
-        "speakers_found": list(set(t.speaker for t in turns)),
+        "speakers_found": sorted(set(t.speaker for t in turns)),
         "num_utterances": len(utterances),
         "num_whisper_pieces": n_raw,
         "num_scenes": len(scenes),

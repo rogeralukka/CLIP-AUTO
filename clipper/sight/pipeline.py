@@ -10,6 +10,7 @@ Runs stage-by-stage (Rule R4) over extracted 2-fps frames:
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from typing import Any, Callable, Dict, List, Optional
@@ -95,6 +96,11 @@ def run_sight_pipeline(
             streamer_name=streamer_name,
         ),
     ) or {}
+
+    sight_jsonl = os.path.join(output_dir, "sight.jsonl")
+    with open(sight_jsonl, "w", encoding="utf-8") as fs:
+        for vf in visual_frames:
+            fs.write(json.dumps(vf.to_dict()) + "\n")
 
     return {
         "frames": len(frame_paths),
